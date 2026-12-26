@@ -487,4 +487,43 @@ export interface ShirokiyAPI {
   onGameLog: (cb: (entry: GameLogEntry) => void) => () => void;
   onGameExit: (cb: (payload: { instanceId: string; code: number | null }) => void) => () => void;
   onCoopStatus: (cb: (status: CoopSessionStatus) => void) => () => void;
+
+  // Cloud World Sync (free GitHub private repo + P2P)
+  cloudListLocalWorlds: (instanceId: string) => Promise<{ name: string; dir: string; sizeBytes: number; updatedAt: string }[]>;
+  cloudListGitHub: () => Promise<CloudWorldRecord[]>;
+  cloudPushWorld: (instanceId: string, worldName: string) => Promise<CloudWorldRecord>;
+  cloudPullWorld: (tagName: string, targetInstanceId: string) => Promise<{ worldDir: string; record: CloudWorldRecord }>;
+  cloudHasToken: () => Promise<boolean>;
+  cloudShareP2P: (instanceId: string, worldName: string) => Promise<{ shareId: string; syncCode: string; tunnelType: string; sizeBytes: number; worldName: string }>;
+  cloudStopP2P: (shareId: string) => Promise<void>;
+  cloudReceiveP2P: (syncCode: string, targetInstanceId: string) => Promise<{ worldName: string; worldDir: string; sizeBytes: number; sha256: string }>;
+
+  // Tools & Utilities
+  toolsGetJvmProfiles: (instanceId: string) => Promise<{
+    hardware: { totalRamMb: number; freeRamMb: number; cpuCores: number; maxJavaMajor: number };
+    profiles: { id: 'zgc' | 'aikar' | 'lowram'; name: string; ramMb: number; jvmArgs: string; reason: string }[];
+  }>;
+  toolsDiffInstances: (idA: string, idB: string) => Promise<{
+    sameMcVersion: boolean;
+    sameLoader: boolean;
+    ramDiffMb: number;
+    identicalCount: number;
+    onlyInA: { name: string; verA?: string; fileA?: string }[];
+    onlyInB: { name: string; verB?: string; fileB?: string }[];
+    versionDiff: { name: string; verA?: string; verB?: string }[];
+  }>;
+  toolsSyncDiffMods: (idA: string, idB: string) => Promise<{ copied: number }>;
+  toolsReadServers: (instanceId: string) => Promise<{ name: string; ip: string }[]>;
+  toolsPingServer: (address: string) => Promise<{ address: string; online: boolean; latencyMs?: number; version?: string; playersOnline?: number; playersMax?: number; motd?: string; error?: string }>;
+  toolsCheckModUpdates: (instanceId: string) => Promise<{ oldFileName: string; newFileName: string; newVersionNumber: string; oldSha1: string; newVersionId: string; projectId: string; downloadUrl: string; newSha1?: string }[]>;
+  toolsApplyModUpdates: (instanceId: string, candidates: any[]) => Promise<{ updated: number; snapshotId: string }>;
+  toolsInspectWorlds: (instanceId: string) => Promise<{ folderName: string; levelName: string; seed: string; gameMode: string; hardcore: boolean; mcVersion: string; spawn: string; sizeBytes: number; lastPlayedIso: string }[]>;
+  toolsApplyPreset: (instanceId: string, presetId: 'fps' | 'balanced' | 'cinematic' | 'pvp') => Promise<{ name: string }>;
+  toolsListShaders: (instanceId: string) => Promise<{ packs: string[]; active: string }>;
+  toolsSetShader: (instanceId: string, shaderName: string) => Promise<void>;
+  toolsExportRecipe: (instanceId: string) => Promise<{ code: string; modCount: number }>;
+  toolsImportRecipe: (code: string, name?: string) => Promise<{ instance: InstanceConfig; installed: number; skipped: number }>;
+  toolsAuditDisk: () => Promise<{ cacheBytes: number; logsBytes: number; crashReportsBytes: number; orphanedCount: number; duplicateGroups: number; totalReclaimableBytes: number }>;
+  toolsCleanDisk: () => Promise<{ freedBytes: number }>;
+  toolsGetTelemetry: () => Promise<{ instanceId: string; name: string; pid: number; ramMb: number; warns: number; errs: number; uptimeSec: number }[]>;
 }

@@ -710,7 +710,15 @@ class MinecraftCore {
                     throw new Error('Не найден исполняемый файл Rust-клиента (.exe). Выберите Horizon/Pomme или локальный .exe.');
                 }
                 node_fs_1.default.mkdirSync(instance.dir, { recursive: true });
-                const activeAcc = this.authManager.getActiveAccount();
+                let activeAcc = this.authManager.getActiveAccount();
+                if (activeAcc.type === 'microsoft') {
+                    try {
+                        activeAcc = await this.authManager.refreshAccountIfNeeded(activeAcc);
+                    }
+                    catch (err) {
+                        pushLog(`[ShirokiyLauncher] Предупреждение: не удалось обновить токен Microsoft (${err.message}).`);
+                    }
+                }
                 const exeNameLower = node_path_1.default.basename(exe).toLowerCase();
                 const isHorizon = instance.rustClientId === 'horizon' || exeNameLower.includes('horizon');
                 const isPomme = instance.rustClientId === 'pomme' || exeNameLower.includes('pomme');
@@ -724,6 +732,22 @@ class MinecraftCore {
                     const preparedDir = await this.prepareHorizonResources(exe, taskId, pushLog);
                     if (preparedDir && !userArgs.includes('--resources')) {
                         args.push('--resources', preparedDir);
+                    }
+                    if (activeAcc.type === 'microsoft' &&
+                        activeAcc.accessToken &&
+                        activeAcc.accessToken !== '0' &&
+                        !userArgs.includes('--session-file')) {
+                        const sessionPath = node_path_1.default.join(instance.dir, `.horizon-session-${Date.now()}.json`);
+                        const sessionPayload = {
+                            name: activeAcc.username,
+                            uuid: activeAcc.uuid,
+                            xuid: '',
+                            user_type: 'msa',
+                            access_token: activeAcc.accessToken,
+                        };
+                        node_fs_1.default.writeFileSync(sessionPath, JSON.stringify(sessionPayload), 'utf-8');
+                        args.push('--session-file', sessionPath);
+                        pushLog(`[ShirokiyLauncher] Передана лицензионная сессия Microsoft для ${activeAcc.username} (--session-file).`);
                     }
                     if (!userArgs.includes('--name')) {
                         args.push('--name', activeAcc.username);

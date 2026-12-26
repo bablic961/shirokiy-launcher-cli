@@ -34,6 +34,15 @@ function fmtDownloads(n) {
     return String(n);
 }
 async function runTui(s) {
+    (0, ui_1.enterAltScreen)();
+    try {
+        await runTuiInner(s);
+    }
+    finally {
+        (0, ui_1.leaveAltScreen)();
+    }
+}
+async function runTuiInner(s) {
     const launchWithFeedback = async (instanceId, quickPlayServer) => {
         const inst = s.mcCore.getInstance(instanceId);
         if (!inst)
@@ -1208,12 +1217,12 @@ async function runTui(s) {
             }
         }
     };
-    // ================= Screen: 10 Killer Features Hub =================
+    // ================= Screen: Tools & Utilities =================
     const openKillerHub = async () => {
         while (true) {
             const act = await (0, ui_1.selectMenu)({
-                title: 'Killer-фичи Shirokiy CLI (10 инструментов)',
-                subtitle: ['Продвинутые инструменты, которых нет в обычных лаунчерах'],
+                title: 'Инструменты и утилиты',
+                subtitle: ['Дополнительные возможности для управления сборками и мирами'],
                 items: [
                     { label: '1. 💾 3D-дискеты (Ретро-ПК)', value: 'floppy', description: 'Полка 3D-дискет, вращение, список модов, вставка в компьютер и Play' },
                     { label: '2. 📊 Live Telemetry HUD', value: 'telemetry', description: 'Мониторинг RAM, sparkline-график, WARN/ERR и остановка игры' },
@@ -1493,7 +1502,7 @@ async function runTui(s) {
                 value: 'quick_play',
             });
         }
-        menuItems.push({ label: '💾 3D-дискеты (Ретро-ПК)', value: 'floppy3d', description: 'Крутить сборки в 3D, смотреть моды, вставлять дискету в компьютер и жать Play' }, { label: '⚡ Killer-фичи (10 инструментов)', value: 'killer_hub', description: 'Телеметрия, авто-тюнер JVM, DNA Diff, радар серверов, NBT, апдейтер, пресеты' }, { label: '★ Главная и рекомендации («Для вас»)', value: 'home', description: 'Персональные подборки модов и сборок по вашим интересам' }, { label: `▤ Мои сборки (${instances.length})`, value: 'instances', description: 'Создание, импорт Prism/MRPACK/CF, Auto-Heal, Auto-Bisect, Time Machine, Rust' }, { label: '🧭 Каталог (Modrinth & CurseForge)', value: 'catalog', description: 'Поиск модов/сборок/шейдеров с автоустановкой зависимостей' }, { label: '🌐 Игра с друзьями (Co-op / P2P)', value: 'coop', badge: coopSt.mode !== 'idle' ? `${ui_1.c.green}${coopSt.inviteCode}${ui_1.c.reset}` : undefined }, { label: '☁ Облачная синхронизация миров (GitHub / P2P)', value: 'cloud_sync', description: 'Бесплатное сохранение и перенос миров (0 ₽, без своего сервера)' }, { label: '👤 Аккаунты и скины', value: 'accounts', description: 'Оффлайн-скины, Ely.by, Microsoft' }, { label: '⚙ Настройки и Java', value: 'settings', description: 'Portable Java 8/17/21/25, RAM, пути и API' }, { label: '⌨ Режим команд (REPL)', value: 'repl', description: 'Слэш-команды (/ls, /play, /health, /migrate...)' }, { label: '✕ Выход', value: 'exit' });
+        menuItems.push({ label: '💾 3D-дискеты (Ретро-ПК)', value: 'floppy3d', description: 'Полноэкранная 3D-комната: вращение мышкой/клавишами, моды на этикетке и Play' }, { label: '🛠 Инструменты и утилиты', value: 'killer_hub', description: 'Телеметрия, авто-тюнер JVM, DNA Diff, радар серверов, NBT, апдейтер, пресеты' }, { label: '★ Главная и рекомендации («Для вас»)', value: 'home', description: 'Персональные подборки модов и сборок по вашим интересам' }, { label: `▤ Мои сборки (${instances.length})`, value: 'instances', description: 'Создание, импорт Prism/MRPACK/CF, Auto-Heal, Auto-Bisect, Time Machine, Rust' }, { label: '🧭 Каталог (Modrinth & CurseForge)', value: 'catalog', description: 'Поиск модов/сборок/шейдеров с автоустановкой зависимостей' }, { label: '🌐 Игра с друзьями (Co-op / P2P)', value: 'coop', badge: coopSt.mode !== 'idle' ? `${ui_1.c.green}${coopSt.inviteCode}${ui_1.c.reset}` : undefined }, { label: '☁ Облачная синхронизация миров (GitHub / P2P)', value: 'cloud_sync', description: 'Бесплатное сохранение и перенос миров (0 ₽, без своего сервера)' }, { label: '👤 Аккаунты и скины', value: 'accounts', description: 'Оффлайн-скины, Ely.by, Microsoft' }, { label: '⚙ Настройки и Java', value: 'settings', description: 'Portable Java 8/17/21/25, RAM, пути и API' }, { label: '⌨ Режим команд (REPL)', value: 'repl', description: 'Слэш-команды (/ls, /play, /health, /migrate...)' }, { label: '✕ Выход', value: 'exit' });
         const pick = await (0, ui_1.selectMenu)({
             title: 'SHIROKIY LAUNCHER TUI',
             subtitle: [

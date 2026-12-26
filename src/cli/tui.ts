@@ -33,7 +33,9 @@ import {
   c,
   clearScreen,
   confirmMenu,
+  enterAltScreen,
   formatBytes,
+  leaveAltScreen,
   MenuOption,
   pauseScreen,
   promptText,
@@ -74,6 +76,15 @@ function fmtDownloads(n: number): string {
 }
 
 export async function runTui(s: TuiServices): Promise<void> {
+  enterAltScreen();
+  try {
+    await runTuiInner(s);
+  } finally {
+    leaveAltScreen();
+  }
+}
+
+async function runTuiInner(s: TuiServices): Promise<void> {
   const launchWithFeedback = async (instanceId: string, quickPlayServer?: string) => {
     const inst = s.mcCore.getInstance(instanceId);
     if (!inst) return;
@@ -1187,12 +1198,12 @@ export async function runTui(s: TuiServices): Promise<void> {
     }
   };
 
-  // ================= Screen: 10 Killer Features Hub =================
+  // ================= Screen: Tools & Utilities =================
   const openKillerHub = async () => {
     while (true) {
       const act = await selectMenu<string>({
-        title: 'Killer-фичи Shirokiy CLI (10 инструментов)',
-        subtitle: ['Продвинутые инструменты, которых нет в обычных лаунчерах'],
+        title: 'Инструменты и утилиты',
+        subtitle: ['Дополнительные возможности для управления сборками и мирами'],
         items: [
           { label: '1. 💾 3D-дискеты (Ретро-ПК)', value: 'floppy', description: 'Полка 3D-дискет, вращение, список модов, вставка в компьютер и Play' },
           { label: '2. 📊 Live Telemetry HUD', value: 'telemetry', description: 'Мониторинг RAM, sparkline-график, WARN/ERR и остановка игры' },
@@ -1450,8 +1461,8 @@ export async function runTui(s: TuiServices): Promise<void> {
     }
 
     menuItems.push(
-      { label: '💾 3D-дискеты (Ретро-ПК)', value: 'floppy3d', description: 'Крутить сборки в 3D, смотреть моды, вставлять дискету в компьютер и жать Play' },
-      { label: '⚡ Killer-фичи (10 инструментов)', value: 'killer_hub', description: 'Телеметрия, авто-тюнер JVM, DNA Diff, радар серверов, NBT, апдейтер, пресеты' },
+      { label: '💾 3D-дискеты (Ретро-ПК)', value: 'floppy3d', description: 'Полноэкранная 3D-комната: вращение мышкой/клавишами, моды на этикетке и Play' },
+      { label: '🛠 Инструменты и утилиты', value: 'killer_hub', description: 'Телеметрия, авто-тюнер JVM, DNA Diff, радар серверов, NBT, апдейтер, пресеты' },
       { label: '★ Главная и рекомендации («Для вас»)', value: 'home', description: 'Персональные подборки модов и сборок по вашим интересам' },
       { label: `▤ Мои сборки (${instances.length})`, value: 'instances', description: 'Создание, импорт Prism/MRPACK/CF, Auto-Heal, Auto-Bisect, Time Machine, Rust' },
       { label: '🧭 Каталог (Modrinth & CurseForge)', value: 'catalog', description: 'Поиск модов/сборок/шейдеров с автоустановкой зависимостей' },

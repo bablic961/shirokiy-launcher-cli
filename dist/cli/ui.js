@@ -5,6 +5,8 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.c = void 0;
 exports.clearScreen = clearScreen;
+exports.enterAltScreen = enterAltScreen;
+exports.leaveAltScreen = leaveAltScreen;
 exports.hideCursor = hideCursor;
 exports.showCursor = showCursor;
 exports.renderHeader = renderHeader;
@@ -35,6 +37,16 @@ function clearScreen() {
         process.stdout.write('\x1b[2J\x1b[H');
     }
 }
+function enterAltScreen() {
+    if (process.stdout.isTTY) {
+        process.stdout.write('\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l');
+    }
+}
+function leaveAltScreen() {
+    if (process.stdout.isTTY) {
+        process.stdout.write('\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l');
+    }
+}
 function hideCursor() {
     if (process.stdout.isTTY)
         process.stdout.write('\x1b[?25l');
@@ -43,16 +55,24 @@ function showCursor() {
     if (process.stdout.isTTY)
         process.stdout.write('\x1b[?25h');
 }
+function stripAnsi(s) {
+    return s.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+}
 function renderHeader(title, subtitle, statusRight) {
-    const width = Math.min(Math.max(process.stdout.columns || 80, 56), 92);
+    const width = Math.max(58, (process.stdout.columns || 120) - 2);
     const inner = width - 2;
     const bar = '─'.repeat(inner);
     console.log(`${exports.c.green}╭${bar}╮${exports.c.reset}`);
-    const rightStr = statusRight ? `  ${exports.c.dim}${statusRight}${exports.c.reset}` : '';
-    console.log(`${exports.c.green}│${exports.c.reset}  ${exports.c.bold}${exports.c.white}${title}${exports.c.reset}${rightStr}`);
+    const titleVis = stripAnsi(title).length;
+    const rightVis = statusRight ? stripAnsi(statusRight).length : 0;
+    const gap = statusRight ? Math.max(2, inner - 4 - titleVis - rightVis) : Math.max(0, inner - 2 - titleVis);
+    const rightStr = statusRight ? `${' '.repeat(gap)}${exports.c.dim}${statusRight}${exports.c.reset}  ` : `${' '.repeat(gap)}`;
+    console.log(`${exports.c.green}│${exports.c.reset}  ${exports.c.bold}${exports.c.white}${title}${exports.c.reset}${rightStr}${exports.c.green}│${exports.c.reset}`);
     if (subtitle && subtitle.length > 0) {
         for (const line of subtitle) {
-            console.log(`${exports.c.green}│${exports.c.reset}  ${exports.c.dim}${line}${exports.c.reset}`);
+            const lVis = stripAnsi(line).length;
+            const pad = Math.max(0, inner - 2 - lVis);
+            console.log(`${exports.c.green}│${exports.c.reset}  ${exports.c.dim}${line}${exports.c.reset}${' '.repeat(pad)}${exports.c.green}│${exports.c.reset}`);
         }
     }
     console.log(`${exports.c.green}╰${bar}╯${exports.c.reset}`);
@@ -122,15 +142,20 @@ function selectMenu(config) {
         process.stdin.resume();
         hideCursor();
         const draw = () => {
+            const cols = Math.max(58, process.stdout.columns || 120);
+            const rows = Math.max(18, process.stdout.rows || 32);
+            const headerRows = 2 + (config.subtitle?.length || 0);
+            const footerCount = config.footerLines?.length || 0;
+            const dynamicMaxVisible = Math.max(6, rows - headerRows - footerCount - 6);
             clearScreen();
             renderHeader(config.title, config.subtitle, config.statusRight);
             console.log('');
             const activeIdx = selectableIndices[cursorPos];
-            let start = Math.max(0, activeIdx - Math.floor(maxVisible / 2));
-            if (start + maxVisible > items.length) {
-                start = Math.max(0, items.length - maxVisible);
+            let start = Math.max(0, activeIdx - Math.floor(dynamicMaxVisible / 2));
+            if (start + dynamicMaxVisible > items.length) {
+                start = Math.max(0, items.length - dynamicMaxVisible);
             }
-            const end = Math.min(items.length, start + maxVisible);
+            const end = Math.min(items.length, start + dynamicMaxVisible);
             if (start > 0) {
                 console.log(`  ${exports.c.gray}▲ ещё ${start} выше...${exports.c.reset}`);
             }
@@ -145,7 +170,9 @@ function selectMenu(config) {
                 const numHint = hotkeyNum >= 1 && hotkeyNum <= 9 ? `${hotkeyNum}` : ' ';
                 const badgeStr = item.badge ? `  ${exports.c.dim}[${exports.c.reset}${item.badge}${exports.c.dim}]${exports.c.reset}` : '';
                 if (selected) {
-                    console.log(`  ${exports.c.green}▸${exports.c.reset} ${exports.c.panelBg}${exports.c.bold}${exports.c.white} ${numHint}  ${item.label} ${exports.c.reset}${badgeStr}`);
+                    const coreText = ` ${numHint}  ${item.label}`;
+                    const padLen = Math.max(1, cols - 6 - stripAnsi(coreText).length - stripAnsi(badgeStr).length);
+                    console.log(`  ${exports.c.green}▸${exports.c.reset} ${exports.c.panelBg}${exports.c.bold}${exports.c.white}${coreText}${exports.c.reset}${exports.c.panelBg}${badgeStr}${' '.repeat(padLen)}${exports.c.reset}`);
                     if (item.description) {
                         console.log(`       ${exports.c.green}${item.description}${exports.c.reset}`);
                     }
@@ -163,14 +190,15 @@ function selectMenu(config) {
                     console.log(`  ${fl}`);
                 }
             }
-            console.log('');
             const defaultHint = allowBack
-                ? '↑/↓ или W/S — выбор · 1–9 — быстро · Enter — открыть · Esc/Q — назад'
-                : '↑/↓ или W/S — выбор · 1–9 — быстро · Enter — открыть';
-            console.log(`  ${exports.c.gray}${config.hint || defaultHint}${exports.c.reset}`);
+                ? '↑/↓ (W/Ц S/Ы) — выбор · 1–9 — быстро · Enter — открыть · Esc/Q/Й — назад'
+                : '↑/↓ (W/Ц S/Ы) — выбор · 1–9 — быстро · Enter — открыть';
+            const hintLine = `  ${exports.c.gray}${config.hint || defaultHint}${exports.c.reset}`;
+            process.stdout.write(`\x1b[${rows};1H\x1b[2K${hintLine}`);
         };
         const cleanup = () => {
             process.stdin.removeListener('keypress', onKey);
+            process.stdout.removeListener('resize', draw);
             showCursor();
             try {
                 process.stdin.setRawMode(wasRaw);
@@ -187,46 +215,47 @@ function selectMenu(config) {
             resolve(val);
         };
         const onKey = (str, key) => {
-            if (key.ctrl && key.name === 'c') {
+            const ch = (str || '').toLowerCase();
+            if (key?.ctrl && key.name === 'c') {
                 cleanup();
-                clearScreen();
+                leaveAltScreen();
                 process.exit(0);
             }
-            if (key.name === 'up' || key.name === 'w' || key.name === 'k') {
+            if (key?.name === 'up' || key?.name === 'w' || key?.name === 'k' || ch === 'ц' || ch === 'л') {
                 cursorPos = (cursorPos - 1 + selectableIndices.length) % selectableIndices.length;
                 draw();
                 return;
             }
-            if (key.name === 'down' || key.name === 's' || key.name === 'j') {
+            if (key?.name === 'down' || key?.name === 's' || key?.name === 'j' || ch === 'ы' || ch === 'о') {
                 cursorPos = (cursorPos + 1) % selectableIndices.length;
                 draw();
                 return;
             }
-            if (key.name === 'home') {
+            if (key?.name === 'home') {
                 cursorPos = 0;
                 draw();
                 return;
             }
-            if (key.name === 'end') {
+            if (key?.name === 'end') {
                 cursorPos = selectableIndices.length - 1;
                 draw();
                 return;
             }
-            if (key.name === 'pageup') {
+            if (key?.name === 'pageup') {
                 cursorPos = Math.max(0, cursorPos - 6);
                 draw();
                 return;
             }
-            if (key.name === 'pagedown') {
+            if (key?.name === 'pagedown') {
                 cursorPos = Math.min(selectableIndices.length - 1, cursorPos + 6);
                 draw();
                 return;
             }
-            if (key.name === 'return' || key.name === 'enter') {
+            if (key?.name === 'return' || key?.name === 'enter') {
                 finish(items[selectableIndices[cursorPos]].value);
                 return;
             }
-            if (allowBack && (key.name === 'escape' || key.name === 'backspace' || key.name === 'q')) {
+            if (allowBack && (key?.name === 'escape' || key?.name === 'backspace' || key?.name === 'q' || ch === 'й')) {
                 finish(null);
                 return;
             }
@@ -238,6 +267,7 @@ function selectMenu(config) {
             }
         };
         process.stdin.on('keypress', onKey);
+        process.stdout.on('resize', draw);
         draw();
     });
 }
