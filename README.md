@@ -1,8 +1,8 @@
 # Shirokiy Launcher CLI (`shirokiy-mc`)
 
-Интерактивный терминальный лаунчер Minecraft с полным набором функций десктопной версии Shirokiy Launcher — работает в любом терминале Windows, Linux и macOS.
+Интерактивный терминальный лаунчер Minecraft с **3D-режимом дискет (Ретро-ПК)**, **10 Killer-фичами**, поддержкой **Rust-клиентов (Horizon/Pomme)**, **бесплатной облачной синхронизацией миров (GitHub / P2P)** и полным функционалом десктопной версии Shirokiy Launcher.
 
-## Установка одной командой
+## Установка / обновление одной командой
 
 ### Windows (PowerShell)
 Работает даже без установленного Node.js (при необходимости автоматически скачает портативный Node.js LTS):
@@ -20,32 +20,30 @@ curl -fsSL https://raw.githubusercontent.com/bablic961/shirokiy-launcher-cli/mai
 ```bash
 npm i -g github:bablic961/shirokiy-launcher-cli
 ```
-Или запуск без установки:
+или запуск без установки:
 ```bash
 npx github:bablic961/shirokiy-launcher-cli
 ```
 
 > Команда называется **`shirokiy-mc`** (или алиас **`shirokiy-launcher`**), чтобы не конфликтовать с музыкальным CLI `shirokiy` (`bablic961/shirokiy-cli`).
 
-## Возможности
+## 3D Floppy Deck + 10 Killer-фич (`v1.1.0`)
 
-- **Интерактивное TUI-меню** со стрелками (`↑`/`↓`, `W`/`S`, `1`–`9`, `Enter`, `Esc`/`Q`) и текстовый REPL-режим (`--repl`)
-- **Ядро Minecraft:** Vanilla, Fabric, NeoForge, Forge, Quilt, авто-установка Portable Temurin Java (8 / 17 / 21 / 25) с проверкой SHA-256
-- **Rust-клиенты и Bedrock:** авто-скачивание и запуск Horizon / Pomme (Rust), помощник миграции **Java → Rust** (миры, ресурспаки, шейдеры, аудит модов) и запуск Bedrock Edition с проверкой лицензии
-- **Каталог Modrinth и CurseForge:** поиск, установка модов с рекурсивными зависимостями, проверка недостающих зависимостей, импорт `.mrpack`, CurseForge `.zip` и **Prism/MultiMC `.zip`**
-- **Shirokiy Auto-Heal & Auto-Bisect:** детерминированный анализ JAR/Mixin/крашей (0 МБ ОЗУ во время игры) и бинарный поиск конфликтного мода
-- **Time Machine:** снимки конфигов/модов/миров, diff и откат в один клик
-- **Co-op / P2P:** создание комнат `SHIROKIY-XXXX`, проверка совместимости модов и подключение к друзьям
-- **Аккаунты и скины:** Offline, Ely.by / authlib-injector и локальный сервер скинов (Microsoft OAuth использует сессию, созданную в десктопном Shirokiy Launcher)
+1. **`shirokiy-mc 3d`** — интерактивный **3D-режим с дискетами и ретро-ПК** (`TrueColor` ANSI): крутите дискету в 3D (`A/D/W/S`, `R`), смотрите список модов на этикетке и обороте, открывайте поиск/рекомендации модов (`M`), вставляйте дискету в дисковод ретро-ПК (`Enter`/`E`) и жмите **PLAY** (`P`/`Enter`).
+2. **`/monitor`** — Live Telemetry HUD (RAM, sparkline-график, счётчики WARN/ERR, остановка и Crash Doctor).
+3. **`/tune`** — Умный авто-тюнер JVM (`Generational ZGC`, `Aikar G1GC`, `Low-RAM`) под реальное железо.
+4. **`/diff`** — Modpack DNA Diff (сравнение модов и конфигов двух сборок + копирование недостающих JAR).
+5. **`/ping` / `/radar`** — Server Status Radar (протокол SLP: MOTD, пинг, онлайн, `servers.dat`, LAN).
+6. **`/updates`** — Пакетный обновлятор модов через Modrinth API с авто-снимком Time Machine.
+7. **`/worlds`** — Чистый NBT-инспектор миров (`level.dat`: сид, режим, спавн, версия, перенос в облако).
+8. **`/presets`** — Пресеты графики `options.txt` (`fps`, `balanced`, `cinematic`, `pvp`) и выбор шейдера Iris.
+9. **`/sharepack` / `/fromrecipe`** — Портативные коды-рецепты сборок `SHIROKIY-PACK-...`.
+10. **`/cleanup`** — Disk Doctor (аудит кэша, логов, неиспользуемых версий и дублей JAR).
 
-## Быстрый старт
+## Основные возможности
 
-```bash
-shirokiy-mc                   # Открыть интерактивное меню (TUI)
-shirokiy-mc --repl            # Текстовый режим слэш-команд
-shirokiy-mc ls                # Список сборок
-shirokiy-mc play 1            # Запустить первую сборку
-shirokiy-mc rust              # Доступные релизы Horizon и Pomme (Rust)
-shirokiy-mc health 1          # Проверка модов (Auto-Heal)
-shirokiy-mc --help            # Все команды
-```
+- **Ядро Minecraft:** Vanilla, Fabric, NeoForge, Forge, Quilt, авто-установка Portable Temurin Java (8/17/21/25) с проверкой SHA-256
+- **Rust-клиенты (Horizon & Pomme) и Bedrock:** авто-подготовка ресурсов Minecraft `26.3` (`horizon-prepare` + Java 25, сохранение `.local`), авто-настройка аргументов и Vulkan ICD для Pomme, миграция **Java → Rust**
+- **Бесплатная облачная синхронизация миров (0 ₽):** приватный репозиторий GitHub (`shirokiy-cloud-saves`, до 2 ГБ на мир, автоподхват `gh auth token`) + прямой P2P-перенос по коду `SHIROKIY-SYNC-XXXX`
+- **Каталог Modrinth и CurseForge**, рекурсивные зависимости, импорт `.mrpack`, CurseForge `.zip` и **Prism/MultiMC `.zip`**
+- **Auto-Heal & Auto-Bisect**, **Time Machine**, **Co-op P2P (`SHIROKIY-XXXX`)**, **Offline/Ely.by и локальные скины**

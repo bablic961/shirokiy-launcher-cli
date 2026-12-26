@@ -13,6 +13,17 @@ import { SkinServer } from '../main/skinServer';
 import { CoopManager } from '../main/coopManager';
 import { RustMigrator } from '../main/rustMigrator';
 import { RecommendationEngine } from '../main/recommendationEngine';
+import { CloudSyncManager } from '../main/cloudSync';
+import { runFloppy3DDeck } from './floppy3d';
+import { printTelemetrySnapshot, runTelemetryHud } from './features/telemetry';
+import { buildJvmProfiles, inspectHostHardware } from './features/jvmTuner';
+import { diffInstances } from './features/dnaDiff';
+import { pingMinecraftServer, readServersDat } from './features/serverRadar';
+import { applyModUpdates, checkModUpdates } from './features/modUpdater';
+import { inspectInstanceWorlds } from './features/worldInspector';
+import { applyGraphicsPreset, GraphicsPresetId } from './features/presetEngine';
+import { exportPackRecipe, importPackRecipe } from './features/packRecipe';
+import { auditLauncherDisk, cleanSafeGarbage } from './features/diskDoctor';
 import { runTui } from './tui';
 import { renderDownloadProgress } from './ui';
 import { ContentCategory, InstanceConfig, JavaMajor, LoaderType } from '../shared/types';
@@ -31,10 +42,13 @@ const c = {
 };
 
 const SLASH_COMMANDS = [
-  '/help', '/ls', '/instances', '/play', '/create', '/import',
+  '/help', '/ls', '/instances', '/play', '/3d', '/create', '/import',
   '/search', '/install', '/deps', '/health', '/doctor', '/bisect',
   '/snapshot', '/snapshots', '/rollback', '/java', '/account',
-  '/account', '/rust', '/migrate', '/coop', '/exit', '/quit',
+  '/rust', '/migrate', '/coop', '/sync',
+  '/monitor', '/tune', '/diff', '/ping', '/radar', '/updates',
+  '/worlds', '/presets', '/sharepack', '/fromrecipe', '/cleanup',
+  '/exit', '/quit',
 ];
 
 const earlyArg = (process.argv[2] || '').toLowerCase();
@@ -47,6 +61,7 @@ if (earlyArg === '-h' || earlyArg === '--help' || earlyArg === 'help') {
   process.exit(0);
 }
 
+let suppressGameLogs = false;
 const store = new LauncherStore();
 const downloader = new DownloadManager((p) => {
   renderDownloadProgress(p);
@@ -61,6 +76,7 @@ const mcCore = new MinecraftCore(
   javaManager,
   authManager,
   (entry) => {
+    if (suppressGameLogs) return;
     const col =
       entry.level === 'FATAL' || entry.level === 'ERROR'
         ? c.red
@@ -72,6 +88,7 @@ const mcCore = new MinecraftCore(
     console.log(`${c.gray}[${entry.timestamp}]${c.reset} ${col}${entry.line}${c.reset}`);
   },
   (instanceId, code) => {
+    if (suppressGameLogs) return;
     console.log(`\n${code === 0 ? c.green : c.red}Игра (${instanceId}) завершилась с кодом ${code ?? 'unknown'}.${c.reset}`);
   },
   skinServer
@@ -84,6 +101,7 @@ const coop = new CoopManager(store, mcCore, authManager, (st) => {
 });
 const rustMigrator = new RustMigrator(mcCore);
 const recs = new RecommendationEngine(store, mcCore, catalog);
+const cloudSync = new CloudSyncManager(store, mcCore);
 
 function resolveInstance(ref: string): InstanceConfig {
   const list = mcCore.getInstances();
@@ -152,6 +170,19 @@ function printHelp() {
     ['/rust', 'Последние релизы Horizon и Pomme (Rust)'],
     ['/migrate <#|имя> [horizon|pomme]', 'Перенос миров/ресурсов и аудит модов Java → Rust'],
     ['/coop join <код> <#|имя>', 'Подключиться к комнате SHIROKIY-XXXX'],
+    ['shirokiy-mc 3d', 'Интерактивный 3D-режим с дискетами и ретро-ПК'],
+    ['/monitor [#|имя]', 'Live Telemetry HUD (RAM, sparkline, логи, WARN/ERR)'],
+    ['/tune <#|имя> [zgc|aikar|lowram]', 'Умный авто-тюнер JVM и ОЗУ под ваше железо'],
+    ['/diff <A> <B>', 'DNA Diff: сравнить две сборки и конфиги'],
+    ['/ping <host[:port]>', 'Server Status Radar (MOTD, пинг, онлайн)'],
+    ['/radar [#|имя]', 'Пинг всех серверов из servers.dat и LAN'],
+    ['/updates <#|имя> [--apply]', 'Пакетное обновление модов через Modrinth API'],
+    ['/worlds <#|имя>', 'NBT-инспектор миров (сид, режим, спавн, версия)'],
+    ['/presets <#|имя> [fps|balanced|cinematic|pvp]', 'Пресеты графики options.txt'],
+    ['/sharepack <#|имя>', 'Экспорт сборки в короткий код SHIROKIY-PACK-...'],
+    ['/fromrecipe <SHIROKIY-PACK-...>', 'Импорт сборки из кода рецепта'],
+    ['/cleanup [--apply]', 'Disk Doctor: аудит и очистка кэша/логов/дублей'],
+    ['/sync <list|push|pull|share|recv>', 'Бесплатная облачная синхронизация миров (GitHub / P2P)'],
     ['/exit', 'Выход'],
   ];
   console.log(`${c.bold}Команды Shirokiy Launcher CLI (${c.green}shirokiy-mc${c.reset}${c.bold}):${c.reset}`);
@@ -398,6 +429,217 @@ async function handleCommand(raw: string): Promise<boolean> {
       console.log(`${c.green}✓${c.reset} ${res.status.message}`);
       return true;
     }
+    if (cmd === 'sync') {
+      const sub = (args[0] || 'list').toLowerCase();
+      if (sub === 'list') {
+        const list = await cloudSync.listGitHubWorlds();
+        if (list.length === 0) {
+          console.log(`${c.dim}В облаке GitHub пока нет сохранённых миров.${c.reset}`);
+        }
+        for (const w of list) {
+          console.log(
+            `  ${c.cyan}${w.tagName}${c.reset}  ${c.white}${w.worldName}${c.reset} ${c.dim}(${w.instanceName} · ${w.mcVersion} · ${(w.sizeBytes / 1024 / 1024).toFixed(2)} МБ)${c.reset}`
+          );
+        }
+        return true;
+      }
+      if (sub === 'push') {
+        const inst = resolveInstance(args[1] || '');
+        const worldName = args.slice(2).join(' ');
+        if (!worldName) throw new Error('Укажите мир: /sync push <#|имя> <папка_мира>');
+        const rec = await cloudSync.pushWorldToGitHub(inst.id, worldName);
+        console.log(`${c.green}✓${c.reset} Мир «${rec.worldName}» загружен в приватный GitHub (${rec.tagName}, ${(rec.sizeBytes / 1024 / 1024).toFixed(2)} МБ).`);
+        return true;
+      }
+      if (sub === 'pull') {
+        const tag = args[1];
+        const inst = resolveInstance(args[2] || '');
+        if (!tag) throw new Error('Укажите тег: /sync pull <world-тег> <#|имя>');
+        const res = await cloudSync.pullWorldFromGitHub(tag, inst.id);
+        console.log(`${c.green}✓${c.reset} Мир «${res.record.worldName}» восстановлен в ${res.worldDir}`);
+        return true;
+      }
+      if (sub === 'share') {
+        const inst = resolveInstance(args[1] || '');
+        const worldName = args.slice(2).join(' ');
+        if (!worldName) throw new Error('Укажите мир: /sync share <#|имя> <папка_мира>');
+        const share = await cloudSync.shareWorldP2P(inst.id, worldName);
+        console.log(`${c.green}✓${c.reset} Код P2P-передачи мира «${share.worldName}»: ${c.bold}${share.syncCode}${c.reset} (${share.tunnelType}, ${(share.sizeBytes / 1024 / 1024).toFixed(2)} МБ)`);
+        console.log(`${c.dim}Нажмите Enter, чтобы закрыть раздачу...${c.reset}`);
+        await new Promise<void>((resolve) => {
+          process.stdin.resume();
+          process.stdin.once('data', () => resolve());
+        });
+        share.stop();
+        console.log(`${c.dim}Раздача остановлена.${c.reset}`);
+        return true;
+      }
+      if (sub === 'recv') {
+        const code = args[1];
+        const inst = resolveInstance(args[2] || '');
+        if (!code) throw new Error('Укажите код: /sync recv <SHIROKIY-SYNC-...> <#|имя>');
+        const res = await cloudSync.receiveWorldP2P(code, inst.id);
+        console.log(`${c.green}✓${c.reset} Мир «${res.worldName}» получен по P2P и сохранён в ${res.worldDir}`);
+        return true;
+      }
+      throw new Error('Использование: /sync <list|push|pull|share|recv>');
+    }
+    if (cmd === '3d' || cmd === 'floppy') {
+      await runFloppy3DDeck({
+        mcCore,
+        catalog,
+        recs,
+        doctor,
+        onLaunch: async (id) => {
+          await mcCore.launchInstance(id);
+        },
+      });
+      return true;
+    }
+    if (cmd === 'monitor') {
+      const target = args[0] ? resolveInstance(args[0]).id : undefined;
+      if (process.stdin.isTTY && args[0] !== '--once') {
+        await runTelemetryHud(mcCore, doctor, target);
+      } else {
+        console.log(printTelemetrySnapshot(mcCore, target));
+      }
+      return true;
+    }
+    if (cmd === 'tune') {
+      const inst = resolveInstance(args[0] || '');
+      const hw = await inspectHostHardware(javaManager);
+      const mods = mcCore.getInstalledContent(inst.id).filter((m) => m.type === 'mod').length;
+      const profiles = buildJvmProfiles(inst, mods, hw);
+      const chosenId = (args[1] || '').toLowerCase();
+      if (chosenId === 'zgc' || chosenId === 'aikar' || chosenId === 'lowram') {
+        const p = profiles.find((x) => x.id === chosenId)!;
+        mcCore.updateInstance(inst.id, { ramMb: p.ramMb, jvmArgs: p.jvmArgs });
+        console.log(`${c.green}✓${c.reset} Применён профиль ${p.name} для «${inst.name}» (${p.ramMb} МБ).`);
+        return true;
+      }
+      console.log(`${c.bold}Железо:${c.reset} ${(hw.totalRamMb / 1024).toFixed(1)} ГБ ОЗУ · ${hw.cpuCores} ядер · max Java ${hw.maxJavaMajor}`);
+      for (const p of profiles) {
+        console.log(`  ${c.green}[${p.id}]${c.reset} ${c.white}${p.name}${c.reset} (${p.ramMb} МБ) — ${c.dim}${p.reason}${c.reset}`);
+      }
+      console.log(`${c.dim}Применить: /tune ${args[0] || 1} <zgc|aikar|lowram>${c.reset}`);
+      return true;
+    }
+    if (cmd === 'diff') {
+      const a = resolveInstance(args[0] || '');
+      const b = resolveInstance(args[1] || '');
+      const rep = diffInstances(mcCore, a.id, b.id);
+      console.log(`${c.bold}DNA Diff: «${rep.a.name}» ↔ «${rep.b.name}»${c.reset}`);
+      console.log(`  MC: ${rep.sameMcVersion ? c.green : c.yellow}${rep.a.mcVersion} vs ${rep.b.mcVersion}${c.reset} · Loader: ${rep.sameLoader ? c.green : c.yellow}${rep.a.loader} vs ${rep.b.loader}${c.reset}`);
+      console.log(`  Совпадает модов: ${c.green}${rep.identicalCount}${c.reset} · Только в A: ${c.cyan}${rep.onlyInA.length}${c.reset} · Только в B: ${c.yellow}${rep.onlyInB.length}${c.reset} · Разные версии: ${c.red}${rep.versionDiff.length}${c.reset}`);
+      for (const m of rep.onlyInA.slice(0, 10)) console.log(`    ${c.cyan}+A${c.reset} ${m.name} (${m.verA || ''})`);
+      for (const m of rep.onlyInB.slice(0, 10)) console.log(`    ${c.yellow}+B${c.reset} ${m.name} (${m.verB || ''})`);
+      for (const m of rep.versionDiff.slice(0, 10)) console.log(`    ${c.red}≠${c.reset}  ${m.name}: ${m.verA} vs ${m.verB}`);
+      return true;
+    }
+    if (cmd === 'ping') {
+      const addr = args[0];
+      if (!addr) throw new Error('Укажите адрес: /ping mc.example.com[:25565]');
+      const res = await pingMinecraftServer(addr);
+      if (!res.online) {
+        console.log(`${c.red}● OFFLINE${c.reset} ${addr} — ${res.error}`);
+      } else {
+        console.log(`${c.green}● ONLINE${c.reset} ${addr} · ${c.cyan}${res.latencyMs} мс${c.reset} · ${res.playersOnline ?? 0}/${res.playersMax ?? 0} · ${res.version || ''}`);
+        if (res.motd) console.log(`  ${c.dim}${res.motd}${c.reset}`);
+      }
+      return true;
+    }
+    if (cmd === 'radar') {
+      const inst = resolveInstance(args[0] || '');
+      const saved = readServersDat(inst.dir);
+      const lan = coop.getLanWorlds();
+      if (saved.length === 0 && lan.length === 0) {
+        console.log(`${c.dim}В servers.dat нет сохранённых серверов и LAN-миров.${c.reset}`);
+        return true;
+      }
+      for (const srv of saved) {
+        const res = await pingMinecraftServer(srv.ip);
+        console.log(
+          res.online
+            ? `  ${c.green}●${c.reset} ${srv.name} (${srv.ip}) · ${c.cyan}${res.latencyMs} мс${c.reset} · ${res.playersOnline}/${res.playersMax}`
+            : `  ${c.red}○${c.reset} ${srv.name} (${srv.ip}) · ${c.dim}${res.error}${c.reset}`
+        );
+      }
+      for (const w of lan) {
+        console.log(`  ${c.cyan}LAN${c.reset} ${w.motd} (127.0.0.1:${w.port})`);
+      }
+      return true;
+    }
+    if (cmd === 'updates') {
+      const inst = resolveInstance(args[0] || '');
+      const apply = args.includes('--apply');
+      const list = await checkModUpdates(mcCore, inst.id);
+      if (list.length === 0) {
+        console.log(`${c.green}✓${c.reset} Все моды в «${inst.name}» актуальны.`);
+        return true;
+      }
+      console.log(`${c.bold}Доступно обновлений для «${inst.name}»: ${list.length}${c.reset}`);
+      for (const u of list) {
+        console.log(`  ${c.yellow}↑${c.reset} ${u.oldFileName} → ${c.green}${u.newFileName}${c.reset} (${u.newVersionNumber})`);
+      }
+      if (apply) {
+        const res = await applyModUpdates(mcCore, timeMachine, downloader, inst.id, list);
+        console.log(`${c.green}✓${c.reset} Обновлено ${res.updated} мод. (бэкап Time Machine: ${res.snapshotId}).`);
+      } else {
+        console.log(`${c.dim}Чтобы применить с авто-бэкапом: /updates ${args[0] || 1} --apply${c.reset}`);
+      }
+      return true;
+    }
+    if (cmd === 'worlds') {
+      const inst = resolveInstance(args[0] || '');
+      const worlds = inspectInstanceWorlds(mcCore, inst.id);
+      if (worlds.length === 0) {
+        console.log(`${c.dim}В сборке «${inst.name}» нет миров.${c.reset}`);
+        return true;
+      }
+      for (const w of worlds) {
+        console.log(`  ${c.green}◆${c.reset} ${c.white}${w.levelName}${c.reset} ${c.dim}(${w.gameMode}${w.hardcore ? ', Хардкор' : ''} · ${w.mcVersion} · ${(w.sizeBytes / 1024 / 1024).toFixed(1)} МБ)${c.reset}`);
+        console.log(`    Сид: ${c.cyan}${w.seed}${c.reset} · Спавн: ${w.spawn}`);
+      }
+      return true;
+    }
+    if (cmd === 'presets') {
+      const inst = resolveInstance(args[0] || '');
+      const p = (args[1] || '').toLowerCase() as GraphicsPresetId;
+      if (!['fps', 'balanced', 'cinematic', 'pvp'].includes(p)) {
+        console.log(`${c.dim}Использование: /presets <#|имя> <fps|balanced|cinematic|pvp>${c.reset}`);
+        return true;
+      }
+      const applied = applyGraphicsPreset(inst.dir, p);
+      console.log(`${c.green}✓${c.reset} Применён пресет «${applied.name}» к «${inst.name}».`);
+      return true;
+    }
+    if (cmd === 'sharepack') {
+      const inst = resolveInstance(args[0] || '');
+      const { code, recipe } = exportPackRecipe(mcCore, inst.id);
+      console.log(`${c.green}✓${c.reset} Рецепт «${recipe.name}» (${recipe.mods.length} элементов):`);
+      console.log(code);
+      return true;
+    }
+    if (cmd === 'fromrecipe') {
+      const code = args[0];
+      if (!code) throw new Error('Укажите код SHIROKIY-PACK-...');
+      const res = await importPackRecipe(mcCore, catalog, code, args.slice(1).join(' ') || undefined);
+      console.log(`${c.green}✓${c.reset} Создана «${res.instance.name}»: установлено ${res.installed}, пропущено ${res.skipped}.`);
+      return true;
+    }
+    if (cmd === 'cleanup') {
+      const apply = args.includes('--apply');
+      const rep = await auditLauncherDisk(store, mcCore);
+      console.log(`${c.bold}Disk Doctor:${c.reset} можно безопасно освободить ${c.cyan}${(rep.totalReclaimableBytes / 1024 / 1024).toFixed(1)} МБ${c.reset}`);
+      console.log(`  Кэш: ${(rep.cacheBytes / 1024 / 1024).toFixed(1)} МБ · Логи: ${(rep.logsBytes / 1024 / 1024).toFixed(1)} МБ · Краши: ${(rep.crashReportsBytes / 1024 / 1024).toFixed(1)} МБ · Дублей мод-групп: ${rep.duplicateModGroups.length}`);
+      if (apply) {
+        const res = cleanSafeGarbage(store, mcCore);
+        console.log(`${c.green}✓${c.reset} Освобождено ${(res.freedBytes / 1024 / 1024).toFixed(1)} МБ (миры и конфиги не затронуты).`);
+      } else {
+        console.log(`${c.dim}Для очистки кэша и логов: /cleanup --apply${c.reset}`);
+      }
+      return true;
+    }
 
     console.log(`${c.yellow}Неизвестная команда: ${trimmed}. Введите /help.${c.reset}`);
   } catch (err) {
@@ -469,8 +711,12 @@ async function main() {
       doctor,
       timeMachine,
       coop,
+      cloudSync,
       rustMigrator,
       onEnterRepl: runRepl,
+      setSuppressGameLogs: (flag: boolean) => {
+        suppressGameLogs = flag;
+      },
     });
   } else {
     await runRepl();

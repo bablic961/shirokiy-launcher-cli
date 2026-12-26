@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { spawn, execFile, ChildProcess } from 'node:child_process';
 import AdmZip from 'adm-zip';
 import {
+  Account,
   CrashAnalysisResult,
   GameLogEntry,
   InstalledContentItem,
@@ -12,7 +13,7 @@ import {
   McVersionSummary,
   RustClientRelease,
 } from '../shared/types';
-import { DownloadFileItem, DownloadManager, USER_AGENT } from './downloader';
+import { DownloadFileItem, DownloadManager, USER_AGENT, verifyFileHash } from './downloader';
 import { extractZipNative, JavaManager } from './javaManager';
 import { AuthManager } from './authManager';
 import { LauncherStore } from './store';
@@ -58,6 +59,7 @@ interface VersionJson {
   assets?: string;
   downloads?: {
     client?: MojangArtifact;
+    server?: MojangArtifact;
   };
   libraries: MojangLibrary[];
 }
@@ -170,6 +172,7 @@ export class MinecraftCore {
   private onExit: (instanceId: string, code: number | null) => void;
 
   private runningProcesses = new Map<string, ChildProcess>();
+  private runningStartedAt = new Map<string, number>();
   private logsByInstance = new Map<string, GameLogEntry[]>();
   private manifestCache: { fetchedAt: number; versions: { id: string; type: string; url: string; releaseTime: string }[] } | null = null;
   private rustReleaseCache: { fetchedAt: number; releases: RustClientRelease[] } | null = null;
@@ -831,7 +834,7 @@ export class MinecraftCore {
 
     this.downloader.createTask(taskId);
     try {
-      // Special path: Native Rust Minecraft Client (no JVM required, auto-downloads if missing!)
+      // Special path: Native Rust Minecraft Client (no JVM required, auto-downloads & prepares resources!)
       if (instance.loader === 'rust') {
         let exe = instance.nativeExecutablePath;
         if ((!exe || !fs.existsSync(exe)) && (instance.rustRepo || instance.rustClientId === 'horizon' || instance.rustClientId === 'pomme')) {
@@ -842,12 +845,60 @@ export class MinecraftCore {
         if (!exe || !fs.existsSync(exe)) {
           throw new Error('Не найден исполняемый файл Rust-клиента (.exe). Выберите Horizon/Pomme или локальный .exe.');
         }
+
+        fs.mkdirSync(instance.dir, { recursive: true });
         const activeAcc = this.authManager.getActiveAccount();
-        const rawArgs = (instance.nativeArgs || '')
+        const exeNameLower = path.basename(exe).toLowerCase();
+        const isHorizon = instance.rustClientId === 'horizon' || exeNameLower.includes('horizon');
+        const isPomme = instance.rustClientId === 'pomme' || exeNameLower.includes('pomme');
+
+        const rawUserArgs = (instance.nativeArgs || '')
           .replace(/\{username\}/g, activeAcc.username)
           .replace(/\{server\}/g, options?.quickPlayServer || '')
           .trim();
-        const args = rawArgs ? rawArgs.split(/\s+/) : [];
+        const userArgs = rawUserArgs ? rawUserArgs.split(/\s+/) : [];
+        let args: string[] = [];
+
+        if (isHorizon) {
+          const preparedDir = await this.prepareHorizonResources(exe, taskId, pushLog);
+          if (preparedDir && !userArgs.includes('--resources')) {
+            args.push('--resources', preparedDir);
+          }
+          if (!userArgs.includes('--name')) {
+            args.push('--name', activeAcc.username);
+          }
+          if (options?.quickPlayServer && !userArgs.includes('--server') && !userArgs.includes('--quickPlayMultiplayer')) {
+            args.push('--server', options.quickPlayServer);
+          }
+          args.push(...userArgs);
+        } else if (isPomme) {
+          const pommeArgs = await this.preparePommeLaunch(
+            instance,
+            activeAcc,
+            options?.quickPlayServer,
+            taskId,
+            pushLog
+          );
+          args.push(...pommeArgs, ...userArgs);
+        } else {
+          args.push(...userArgs);
+        }
+
+        const childEnv: NodeJS.ProcessEnv = { ...process.env };
+        if (
+          process.platform === 'win32' &&
+          !childEnv.VK_DRIVER_FILES &&
+          !childEnv.VK_ADD_DRIVER_FILES &&
+          !childEnv.VK_ICD_FILENAMES
+        ) {
+          const icd = this.detectWindowsVulkanIcd();
+          if (icd) {
+            childEnv.VK_DRIVER_FILES = icd;
+            childEnv.VK_ADD_DRIVER_FILES = icd;
+            childEnv.VK_ICD_FILENAMES = icd;
+            pushLog(`[ShirokiyLauncher] Vulkan ICD: ${icd}`);
+          }
+        }
 
         pushLog(`[ShirokiyLauncher] Запуск нативного Rust-клиента: ${exe}`);
         if (args.length > 0) pushLog(`[ShirokiyLauncher] Аргументы: ${args.join(' ')}`);
@@ -867,17 +918,31 @@ export class MinecraftCore {
         });
 
         const child = spawn(exe, args, {
-          cwd: path.dirname(exe),
+          cwd: instance.dir,
+          env: childEnv,
           windowsHide: false,
           stdio: ['ignore', 'pipe', 'pipe'],
         });
+        let vulkanHintShown = false;
+        const handleRustChunk = (chunk: Buffer) => {
+          const text = chunk.toString('utf-8');
+          pushLog(text);
+          if (!vulkanHintShown && /ErrorIncompatibleDriver|Found no drivers|Vulkan error/i.test(text)) {
+            vulkanHintShown = true;
+            pushLog(
+              '[ShirokiyLauncher] Подсказка: Vulkan-драйвер не зарегистрирован в Windows (или терминал запущен от Администратора, где Vulkan Loader игнорирует VK_DRIVER_FILES). Для Pomme переустановите драйвер GPU (чистая установка) либо запускайте терминал без прав Администратора; Horizon умеет работать через DirectX 12.'
+            );
+          }
+        };
         this.runningProcesses.set(instanceId, child);
-        child.stdout?.on('data', (chunk: Buffer) => pushLog(chunk.toString('utf-8')));
-        child.stderr?.on('data', (chunk: Buffer) => pushLog(chunk.toString('utf-8')));
+        this.runningStartedAt.set(instanceId, startTime);
+        child.stdout?.on('data', handleRustChunk);
+        child.stderr?.on('data', handleRustChunk);
         child.on('error', (err) => pushLog(`[ShirokiyLauncher] Ошибка Rust-клиента: ${err.message}`));
         child.on('exit', (code) => {
           const dur = Math.round((Date.now() - startTime) / 1000);
           this.runningProcesses.delete(instanceId);
+          this.runningStartedAt.delete(instanceId);
           this.store.updateLastHistoryExit(instanceId, launchedAt, code ?? -1, dur);
           pushLog(`[ShirokiyLauncher] Rust-клиент завершился с кодом ${code ?? 'unknown'} (${dur} сек.)`);
           this.onExit(instanceId, code);
@@ -1384,6 +1449,53 @@ export class MinecraftCore {
       const installDir = path.join(dataDir, 'rust-clients', targetClientId, safeTag);
       const cacheFile = path.join(dataDir, 'cache', rel.fileName);
 
+      // Helper to scan extracted directory for main client executable
+      const findMainExe = (root: string): { full: string; name: string; size: number } | null => {
+        if (!fs.existsSync(root)) return null;
+        const exes: { full: string; name: string; size: number }[] = [];
+        const walk = (dir: string) => {
+          for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            if (entry.name === '.local') continue;
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) walk(full);
+            else if (entry.isFile() && entry.name.toLowerCase().endsWith('.exe')) {
+              exes.push({ full, name: entry.name.toLowerCase(), size: fs.statSync(full).size });
+            }
+          }
+        };
+        walk(root);
+        if (exes.length === 0) return null;
+        return (
+          exes.find((e) => !/setup|unins|server|crash|update/i.test(e.name) && e.name.includes(targetClientId)) ||
+          exes.find((e) => !/setup|unins|server|crash|update/i.test(e.name)) ||
+          exes.sort((a, b) => b.size - a.size)[0]
+        );
+      };
+
+      // Reuse already-installed client for the exact same tag without wiping .local resources
+      const existingExe = findMainExe(installDir);
+      if (existingExe && existingExe.size > 1_000_000) {
+        const updated = this.updateInstance(instanceId, {
+          nativeExecutablePath: existingExe.full,
+          rustClientId: targetClientId,
+          rustRepo: targetRepo,
+          loaderVersion: rel.tag,
+          mcVersion: `Rust ${rel.tag}`,
+        });
+        this.downloader.emit({
+          taskId,
+          title: `${rel.name} ${rel.tag}`,
+          phase: 'Клиент уже установлен (используется кэш)',
+          downloadedBytes: 1,
+          totalBytes: 1,
+          completedFiles: 1,
+          totalFiles: 1,
+          speedBytesPerSec: 0,
+          status: 'done',
+        });
+        return updated;
+      }
+
       let downloaded = 0;
       let total = 32 * 1024 * 1024;
       let windowBytes = 0;
@@ -1434,6 +1546,32 @@ export class MinecraftCore {
         status: 'active',
       });
 
+      // Preserve any previously prepared .local directory (e.g. Horizon 26.3 resources)
+      const findLocalDir = (root: string): string | null => {
+        if (!fs.existsSync(root)) return null;
+        const direct = path.join(root, '.local');
+        if (fs.existsSync(direct)) return direct;
+        for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+          if (ent.isDirectory()) {
+            const nested = path.join(root, ent.name, '.local');
+            if (fs.existsSync(nested)) return nested;
+          }
+        }
+        return null;
+      };
+
+      let preservedLocal: string | null = null;
+      const oldLocal = findLocalDir(installDir);
+      if (oldLocal) {
+        const tmpPreserve = path.join(dataDir, 'rust-clients', `.preserve-local-${Date.now()}`);
+        try {
+          fs.renameSync(oldLocal, tmpPreserve);
+          preservedLocal = tmpPreserve;
+        } catch {
+          preservedLocal = null;
+        }
+      }
+
       fs.rmSync(installDir, { recursive: true, force: true });
       fs.mkdirSync(installDir, { recursive: true });
 
@@ -1444,27 +1582,22 @@ export class MinecraftCore {
         fs.renameSync(cacheFile, path.join(installDir, rel.fileName));
       }
 
-      // Find main executable inside extracted directory
-      const exes: { full: string; name: string; size: number }[] = [];
-      const walk = (dir: string) => {
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-          const full = path.join(dir, entry.name);
-          if (entry.isDirectory()) walk(full);
-          else if (entry.isFile() && entry.name.toLowerCase().endsWith('.exe')) {
-            exes.push({ full, name: entry.name.toLowerCase(), size: fs.statSync(full).size });
-          }
-        }
-      };
-      walk(installDir);
-
-      if (exes.length === 0) {
+      const preferred = findMainExe(installDir);
+      if (!preferred) {
+        if (preservedLocal) fs.rmSync(preservedLocal, { recursive: true, force: true });
         throw new Error(`В распакованном архиве ${rel.fileName} не найден .exe файл.`);
       }
 
-      const preferred =
-        exes.find((e) => !/setup|unins|server|crash|update/i.test(e.name) && e.name.includes(targetClientId)) ||
-        exes.find((e) => !/setup|unins|server|crash|update/i.test(e.name)) ||
-        exes.sort((a, b) => b.size - a.size)[0];
+      // Restore preserved .local next to the extracted executable
+      if (preservedLocal && fs.existsSync(preservedLocal)) {
+        const restoreTarget = path.join(path.dirname(preferred.full), '.local');
+        try {
+          fs.rmSync(restoreTarget, { recursive: true, force: true });
+          fs.renameSync(preservedLocal, restoreTarget);
+        } catch {
+          // Leave untouched if cross-device move fails
+        }
+      }
 
       const updated = this.updateInstance(instanceId, {
         nativeExecutablePath: preferred.full,
@@ -1504,6 +1637,300 @@ export class MinecraftCore {
     } finally {
       this.downloader.finishTask(taskId);
     }
+  }
+
+  private detectWindowsVulkanIcd(): string | null {
+    if (process.platform !== 'win32') return null;
+    const repoDir = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'DriverStore', 'FileRepository');
+    if (!fs.existsSync(repoDir)) return null;
+    const priorityNames = ['nv-vk64.json', 'amd-vulkan64.json', 'igvk64.json'];
+    const found: { priority: number; mtimeMs: number; fullPath: string }[] = [];
+    try {
+      for (const entry of fs.readdirSync(repoDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const lower = entry.name.toLowerCase();
+        if (!/^(nv|amd|u0|iigd|igdlh)/.test(lower)) continue;
+        const subDir = path.join(repoDir, entry.name);
+        for (let p = 0; p < priorityNames.length; p++) {
+          const candidate = path.join(subDir, priorityNames[p]);
+          if (fs.existsSync(candidate)) {
+            const st = fs.statSync(candidate);
+            found.push({ priority: p, mtimeMs: st.mtimeMs, fullPath: candidate });
+          }
+        }
+      }
+    } catch {
+      return null;
+    }
+    if (found.length === 0) return null;
+    found.sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : b.mtimeMs - a.mtimeMs));
+    return found[0].fullPath;
+  }
+
+  private async ensureRustMinecraftAssets(
+    mcVersion: string,
+    pinnedManifestSha1: string | undefined,
+    includeServerJar: boolean,
+    includeSounds: boolean,
+    taskId: string,
+    pushLog: (s: string) => void
+  ): Promise<{ versionJson: VersionJson; clientJar: string; serverJar: string }> {
+    const dataDir = this.store.getSettings().dataDir;
+    const versionDir = path.join(dataDir, 'versions', mcVersion);
+    fs.mkdirSync(versionDir, { recursive: true });
+    const versionJsonPath = path.join(versionDir, `${mcVersion}.json`);
+
+    let versionJson: VersionJson | null = null;
+    if (pinnedManifestSha1) {
+      const validExisting = await verifyFileHash(versionJsonPath, pinnedManifestSha1);
+      if (!validExisting) {
+        const pinnedUrl = `https://piston-meta.mojang.com/v1/packages/${pinnedManifestSha1}/${mcVersion}.json`;
+        pushLog(`[ShirokiyLauncher] Загрузка точного манифеста Minecraft ${mcVersion} (${pinnedManifestSha1.slice(0, 8)})...`);
+        try {
+          await this.downloader.downloadSingle(pinnedUrl, versionJsonPath, { sha1: pinnedManifestSha1 });
+        } catch {
+          // Fall back to latest Mojang manifest for this version
+          versionJson = await this.ensureVanillaVersionJson(mcVersion);
+        }
+      }
+      if (!versionJson && fs.existsSync(versionJsonPath)) {
+        versionJson = JSON.parse(fs.readFileSync(versionJsonPath, 'utf-8')) as VersionJson;
+      }
+    }
+    if (!versionJson) {
+      versionJson = await this.ensureVanillaVersionJson(mcVersion);
+    }
+
+    const clientJar = path.join(versionDir, `${mcVersion}.jar`);
+    const serverJar = path.join(versionDir, 'server.jar');
+    const downloads: DownloadFileItem[] = [];
+
+    if (versionJson.downloads?.client?.url) {
+      downloads.push({
+        url: versionJson.downloads.client.url,
+        dest: clientJar,
+        sha1: versionJson.downloads.client.sha1,
+        size: versionJson.downloads.client.size,
+      });
+    }
+    if (includeServerJar && versionJson.downloads?.server?.url) {
+      downloads.push({
+        url: versionJson.downloads.server.url,
+        dest: serverJar,
+        sha1: versionJson.downloads.server.sha1,
+        size: versionJson.downloads.server.size,
+      });
+    }
+
+    if (includeServerJar && Array.isArray(versionJson.libraries)) {
+      const libPlan = this.collectLibraryPlan(versionJson, path.join(dataDir, 'libraries'));
+      downloads.push(...libPlan.downloads);
+    }
+
+    if (versionJson.assetIndex) {
+      const indexDir = path.join(dataDir, 'assets', 'indexes');
+      fs.mkdirSync(indexDir, { recursive: true });
+      const indexPath = path.join(indexDir, `${versionJson.assetIndex.id}.json`);
+      const indexValid = await verifyFileHash(indexPath, versionJson.assetIndex.sha1);
+      if (!indexValid) {
+        await this.downloader.downloadSingle(versionJson.assetIndex.url, indexPath, {
+          sha1: versionJson.assetIndex.sha1,
+        });
+      }
+      const indexJson = JSON.parse(fs.readFileSync(indexPath, 'utf-8')) as {
+        objects: Record<string, { hash: string; size: number }>;
+      };
+      const objectsDir = path.join(dataDir, 'assets', 'objects');
+      for (const [assetKey, obj] of Object.entries(indexJson.objects || {})) {
+        if (!includeSounds && assetKey.includes('sounds/')) continue;
+        const prefix = obj.hash.slice(0, 2);
+        downloads.push({
+          url: `https://resources.download.minecraft.net/${prefix}/${obj.hash}`,
+          dest: path.join(objectsDir, prefix, obj.hash),
+          sha1: obj.hash,
+          size: obj.size,
+        });
+      }
+    }
+
+    if (downloads.length > 0) {
+      pushLog(`[ShirokiyLauncher] Проверка/загрузка базовых ресурсов Minecraft ${mcVersion} (${downloads.length} файлов)...`);
+      await this.downloader.downloadBatch(
+        taskId,
+        `Ресурсы Minecraft ${mcVersion} для Rust`,
+        'Загрузка базовых файлов и ассетов...',
+        downloads
+      );
+    }
+
+    return { versionJson, clientJar, serverJar };
+  }
+
+  private async prepareHorizonResources(
+    exePath: string,
+    taskId: string,
+    pushLog: (s: string) => void
+  ): Promise<string | null> {
+    const horizonDir = path.dirname(exePath);
+    const lockPath = path.join(horizonDir, 'research-lock.json');
+    const prepareExe = path.join(
+      horizonDir,
+      process.platform === 'win32' ? 'horizon-prepare.exe' : 'horizon-prepare'
+    );
+    if (!fs.existsSync(lockPath) || !fs.existsSync(prepareExe)) {
+      return null;
+    }
+
+    const lock = JSON.parse(fs.readFileSync(lockPath, 'utf-8')) as {
+      minecraft?: { version?: string; manifest_sha1?: string; java_major?: number };
+    };
+    const mcVersion = lock.minecraft?.version || '26.3';
+    const manifestSha1 = lock.minecraft?.manifest_sha1;
+    const javaMajor = lock.minecraft?.java_major || 25;
+
+    const preparedDir = path.join(horizonDir, '.local', 'horizon-client', mcVersion);
+    const markerPath = path.join(preparedDir, '.shirokiy-prepared.json');
+    if (
+      fs.existsSync(markerPath) &&
+      fs.existsSync(preparedDir) &&
+      fs.readdirSync(preparedDir).length >= 3
+    ) {
+      return preparedDir;
+    }
+
+    pushLog(`[ShirokiyLauncher] Первая подготовка ресурсов Horizon (Minecraft ${mcVersion}, Java ${javaMajor})...`);
+    const { serverJar } = await this.ensureRustMinecraftAssets(
+      mcVersion,
+      manifestSha1,
+      true,
+      false,
+      taskId,
+      pushLog
+    );
+
+    if (!fs.existsSync(serverJar)) {
+      throw new Error(`Не удалось скачать server.jar для Minecraft ${mcVersion} (нужен для horizon-prepare).`);
+    }
+
+    pushLog(`[ShirokiyLauncher] Проверка Java ${javaMajor} для распаковки текстур и данных Horizon...`);
+    const java = await this.javaManager.ensureJavaForMc(mcVersion, undefined, javaMajor);
+    pushLog(`[ShirokiyLauncher] Java ${java.major}: ${java.path}`);
+
+    const dataDir = this.store.getSettings().dataDir;
+    const javaBinDir = path.dirname(java.path);
+    const javaHomeDir = path.dirname(javaBinDir);
+    const prepEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      JAVA_HOME: javaHomeDir,
+      PATH: `${javaBinDir}${path.delimiter}${process.env.PATH || ''}`,
+      HORIZON_MINECRAFT_DIR: dataDir,
+      HORIZON_SERVER_JAR: serverJar,
+    };
+
+    pushLog(`[ShirokiyLauncher] Запуск horizon-prepare --prepare (это выполняется один раз)...`);
+    this.downloader.emit({
+      taskId,
+      title: `Подготовка ресурсов Horizon (${mcVersion})`,
+      phase: 'Извлечение текстур, моделей, шрифтов и панорамы (horizon-prepare)...',
+      downloadedBytes: 0,
+      totalBytes: 1,
+      completedFiles: 0,
+      totalFiles: 1,
+      speedBytesPerSec: 0,
+      status: 'active',
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      const prepProc = spawn(
+        prepareExe,
+        ['--prepare', '--server-jar', serverJar, '--minecraft-dir', dataDir, '--root', horizonDir],
+        {
+          cwd: horizonDir,
+          env: prepEnv,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }
+      );
+      let stderrTail = '';
+      prepProc.stdout?.on('data', (chunk: Buffer) => pushLog(chunk.toString('utf-8')));
+      prepProc.stderr?.on('data', (chunk: Buffer) => {
+        const s = chunk.toString('utf-8');
+        stderrTail = (stderrTail + s).slice(-1500);
+        pushLog(s);
+      });
+      prepProc.on('error', (err) => reject(new Error(`Ошибка запуска horizon-prepare: ${err.message}`)));
+      prepProc.on('exit', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`horizon-prepare завершился с кодом ${code ?? 'unknown'}: ${stderrTail.trim()}`));
+      });
+    });
+
+    if (!fs.existsSync(preparedDir) || fs.readdirSync(preparedDir).length < 2) {
+      throw new Error(`horizon-prepare завершился без создания ресурсов в ${preparedDir}`);
+    }
+
+    fs.writeFileSync(
+      markerPath,
+      JSON.stringify({ version: mcVersion, preparedAt: new Date().toISOString() }, null, 2),
+      'utf-8'
+    );
+    pushLog(`[ShirokiyLauncher] Ресурсы Horizon готовы: ${preparedDir}`);
+    return preparedDir;
+  }
+
+  private async preparePommeLaunch(
+    instance: InstanceConfig,
+    activeAcc: Account,
+    quickPlayServer: string | undefined,
+    taskId: string,
+    pushLog: (s: string) => void
+  ): Promise<string[]> {
+    const tagRef = `${instance.loaderVersion || ''} ${instance.mcVersion || ''}`;
+    const verMatch = tagRef.match(/\+([0-9]+\.[0-9]+(?:\.[0-9]+)?)/);
+    const mcVersion = verMatch ? verMatch[1] : '26.3';
+
+    await this.ensureRustMinecraftAssets(mcVersion, undefined, false, false, taskId, pushLog);
+
+    const dataDir = this.store.getSettings().dataDir;
+    const args: string[] = [
+      '--version',
+      mcVersion,
+      '--username',
+      activeAcc.username,
+      '--uuid',
+      activeAcc.uuid,
+      '--access-token',
+      activeAcc.accessToken || '0',
+      '--assets-dir',
+      path.join(dataDir, 'assets'),
+      '--versions-dir',
+      path.join(dataDir, 'versions'),
+      '--game-dir',
+      instance.dir,
+      '--no-update',
+    ];
+    if (quickPlayServer) {
+      args.push('--quick-access-multiplayer', quickPlayServer);
+    }
+    return args;
+  }
+
+  public getRunningInstanceIds(): string[] {
+    return Array.from(this.runningProcesses.keys());
+  }
+
+  public getRunningProcessesInfo(): { instanceId: string; pid: number; startedAt: number }[] {
+    const out: { instanceId: string; pid: number; startedAt: number }[] = [];
+    for (const [instanceId, proc] of this.runningProcesses.entries()) {
+      if (proc.pid) {
+        out.push({
+          instanceId,
+          pid: proc.pid,
+          startedAt: this.runningStartedAt.get(instanceId) || Date.now(),
+        });
+      }
+    }
+    return out;
   }
 
   public killInstance(instanceId: string): void {

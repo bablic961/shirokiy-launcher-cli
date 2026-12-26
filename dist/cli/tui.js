@@ -6,6 +6,16 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.runTui = runTui;
 const node_fs_1 = __importDefault(require("node:fs"));
 const node_os_1 = __importDefault(require("node:os"));
+const floppy3d_1 = require("./floppy3d");
+const telemetry_1 = require("./features/telemetry");
+const jvmTuner_1 = require("./features/jvmTuner");
+const dnaDiff_1 = require("./features/dnaDiff");
+const serverRadar_1 = require("./features/serverRadar");
+const modUpdater_1 = require("./features/modUpdater");
+const worldInspector_1 = require("./features/worldInspector");
+const presetEngine_1 = require("./features/presetEngine");
+const packRecipe_1 = require("./features/packRecipe");
+const diskDoctor_1 = require("./features/diskDoctor");
 const ui_1 = require("./ui");
 function loaderBadge(inst) {
     if (inst.loader === 'rust') {
@@ -31,14 +41,16 @@ async function runTui(s) {
         (0, ui_1.clearScreen)();
         (0, ui_1.renderHeader)(`Запуск: ${inst.name}`, [`${inst.mcVersion} · ${inst.loader.toUpperCase()}`]);
         console.log('');
+        s.setSuppressGameLogs?.(false);
         try {
-            await s.mcCore.launchInstance(instanceId, quickPlayServer ? { quickPlayServer } : undefined);
-            console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Процесс запущен. Логи выводятся ниже — можно закрыть игру и вернуться в меню.`);
+            const res = await s.mcCore.launchInstance(instanceId, quickPlayServer ? { quickPlayServer } : undefined);
+            console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Процесс запущен${res.pid ? ` (PID ${res.pid})` : ''}. Логи ниже — нажмите ${ui_1.c.white}Enter${ui_1.c.reset} в любой момент, чтобы вернуться в меню (игра продолжит работать).\n`);
         }
         catch (err) {
             console.log(`\n  ${ui_1.c.red}✗ Ошибка запуска:${ui_1.c.reset} ${err.message}`);
         }
         await (0, ui_1.pauseScreen)('Нажмите Enter, чтобы вернуться в меню...');
+        s.setSuppressGameLogs?.(true);
     };
     // ================= Screen: Home & Personalized Recommendations =================
     const openRecommendations = async () => {
@@ -1056,6 +1068,416 @@ async function runTui(s) {
             }
         }
     };
+    // ================= Screen: Free Cloud World Sync (GitHub / P2P) =================
+    const openCloudSync = async () => {
+        while (true) {
+            const hasToken = Boolean(s.cloudSync.resolveGitHubToken());
+            const act = await (0, ui_1.selectMenu)({
+                title: 'Облачная синхронизация миров (0 ₽)',
+                subtitle: [
+                    `GitHub приватное хранилище: ${hasToken ? `${ui_1.c.green}подключено${ui_1.c.reset}` : `${ui_1.c.yellow}токен не задан (gh auth login или введите ниже)${ui_1.c.reset}`}`,
+                    'Также доступен прямой P2P-перенос мира по коду SHIROKIY-SYNC-XXXX без аккаунтов.',
+                ],
+                items: [
+                    { label: '↑ Отправить мир в облако GitHub', value: 'gh_push', description: 'Приватный репозиторий shirokiy-cloud-saves (до 2 ГБ на мир)' },
+                    { label: '↓ Скачать мир из облака GitHub', value: 'gh_pull', description: 'С проверкой SHA-256 и автоматическим бэкапом локального мира' },
+                    { label: '⇄ Раздать мир другу по P2P (код)', value: 'p2p_share', description: 'Прямая передача через bore.pub / LAN без сервера и аккаунтов' },
+                    { label: '⇄ Получить мир по P2P-коду', value: 'p2p_recv', description: 'Вставьте SHIROKIY-SYNC-XXXX' },
+                    { label: '🔑 Настроить GitHub токен / репозиторий', value: 'token' },
+                    { label: 'Назад', value: 'back' },
+                ],
+            });
+            if (!act || act === 'back')
+                return;
+            const pickInstance = async (title) => {
+                const list = s.mcCore.getInstances();
+                if (list.length === 0) {
+                    console.log(`\n  ${ui_1.c.yellow}Сборок пока нет.${ui_1.c.reset}`);
+                    await (0, ui_1.pauseScreen)();
+                    return null;
+                }
+                return (0, ui_1.selectMenu)({
+                    title,
+                    items: list.map((inst) => ({ label: inst.name, badge: loaderBadge(inst), value: inst })),
+                });
+            };
+            const pickLocalWorld = async (inst) => {
+                const worlds = s.cloudSync.listLocalWorlds(inst.id);
+                if (worlds.length === 0) {
+                    console.log(`\n  ${ui_1.c.yellow}В сборке «${inst.name}» нет миров в папке saves/.${ui_1.c.reset}`);
+                    await (0, ui_1.pauseScreen)();
+                    return null;
+                }
+                return (0, ui_1.selectMenu)({
+                    title: `Выберите мир: ${inst.name}`,
+                    items: worlds.map((w) => ({
+                        label: w.name,
+                        badge: (0, ui_1.formatBytes)(w.sizeBytes),
+                        value: w.name,
+                    })),
+                });
+            };
+            try {
+                if (act === 'gh_push') {
+                    const inst = await pickInstance('Сборка-источник мира');
+                    if (!inst)
+                        continue;
+                    const worldName = await pickLocalWorld(inst);
+                    if (!worldName)
+                        continue;
+                    (0, ui_1.clearScreen)();
+                    (0, ui_1.renderHeader)('Загрузка мира в облако GitHub', [`${inst.name} → ${worldName}`]);
+                    const rec = await s.cloudSync.pushWorldToGitHub(inst.id, worldName);
+                    console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Мир «${rec.worldName}» сохранён (${rec.tagName}, ${(0, ui_1.formatBytes)(rec.sizeBytes)}).`);
+                    await (0, ui_1.pauseScreen)();
+                }
+                else if (act === 'gh_pull') {
+                    (0, ui_1.clearScreen)();
+                    (0, ui_1.renderHeader)('Облачные миры GitHub', ['Загрузка списка...']);
+                    const records = await s.cloudSync.listGitHubWorlds();
+                    if (records.length === 0) {
+                        console.log(`\n  ${ui_1.c.dim}В облаке пока нет сохранённых миров.${ui_1.c.reset}`);
+                        await (0, ui_1.pauseScreen)();
+                        continue;
+                    }
+                    const rec = await (0, ui_1.selectMenu)({
+                        title: 'Выберите облачный мир',
+                        items: records.map((r) => ({
+                            label: r.worldName,
+                            badge: `${r.mcVersion} · ${(0, ui_1.formatBytes)(r.sizeBytes)}`,
+                            description: `${r.instanceName} · ${r.updatedAt.slice(0, 16).replace('T', ' ')}`,
+                            value: r,
+                        })),
+                    });
+                    if (!rec || !rec.tagName)
+                        continue;
+                    const inst = await pickInstance('В какую сборку скачать мир?');
+                    if (!inst)
+                        continue;
+                    const res = await s.cloudSync.pullWorldFromGitHub(rec.tagName, inst.id);
+                    console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Мир «${res.record.worldName}» восстановлен в ${res.worldDir}`);
+                    await (0, ui_1.pauseScreen)();
+                }
+                else if (act === 'p2p_share') {
+                    const inst = await pickInstance('Сборка для P2P-раздачи мира');
+                    if (!inst)
+                        continue;
+                    const worldName = await pickLocalWorld(inst);
+                    if (!worldName)
+                        continue;
+                    (0, ui_1.clearScreen)();
+                    (0, ui_1.renderHeader)('Подготовка P2P-раздачи мира...', [`${inst.name} → ${worldName}`]);
+                    const share = await s.cloudSync.shareWorldP2P(inst.id, worldName);
+                    (0, ui_1.clearScreen)();
+                    (0, ui_1.renderHeader)('P2P-раздача мира активна', [
+                        `Мир: ${share.worldName} (${(0, ui_1.formatBytes)(share.sizeBytes)})`,
+                        `Канал: ${share.tunnelType === 'bore' ? 'bore.pub (Интернет)' : 'LAN (локальная сеть)'}`,
+                    ]);
+                    console.log(`\n  Код для друга: ${ui_1.c.bold}${ui_1.c.green}${share.syncCode}${ui_1.c.reset}\n`);
+                    await (0, ui_1.pauseScreen)('Нажмите Enter, чтобы остановить раздачу...');
+                    share.stop();
+                }
+                else if (act === 'p2p_recv') {
+                    const code = await (0, ui_1.promptText)('Код синхронизации (SHIROKIY-SYNC-...)');
+                    if (!code)
+                        continue;
+                    const inst = await pickInstance('В какую сборку принять мир?');
+                    if (!inst)
+                        continue;
+                    (0, ui_1.clearScreen)();
+                    (0, ui_1.renderHeader)('Приём мира по P2P...', [code]);
+                    const res = await s.cloudSync.receiveWorldP2P(code, inst.id);
+                    console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Мир «${res.worldName}» (${(0, ui_1.formatBytes)(res.sizeBytes)}) сохранён в ${res.worldDir}`);
+                    await (0, ui_1.pauseScreen)();
+                }
+                else if (act === 'token') {
+                    const cfg = s.store.getSettings();
+                    const tok = await (0, ui_1.promptText)('GitHub Personal Access Token (scope: repo, пусто — авто из gh)', cfg.githubSyncToken || '', true);
+                    if (tok !== null) {
+                        const repo = await (0, ui_1.promptText)('Имя приватного репозитория', cfg.githubSyncRepo || 'shirokiy-cloud-saves');
+                        s.store.updateSettings({
+                            githubSyncToken: tok.trim() || undefined,
+                            githubSyncRepo: repo?.trim() || 'shirokiy-cloud-saves',
+                        });
+                    }
+                }
+            }
+            catch (err) {
+                console.log(`\n  ${ui_1.c.red}✗${ui_1.c.reset} ${err.message}`);
+                await (0, ui_1.pauseScreen)();
+            }
+        }
+    };
+    // ================= Screen: 10 Killer Features Hub =================
+    const openKillerHub = async () => {
+        while (true) {
+            const act = await (0, ui_1.selectMenu)({
+                title: 'Killer-фичи Shirokiy CLI (10 инструментов)',
+                subtitle: ['Продвинутые инструменты, которых нет в обычных лаунчерах'],
+                items: [
+                    { label: '1. 💾 3D-дискеты (Ретро-ПК)', value: 'floppy', description: 'Полка 3D-дискет, вращение, список модов, вставка в компьютер и Play' },
+                    { label: '2. 📊 Live Telemetry HUD', value: 'telemetry', description: 'Мониторинг RAM, sparkline-график, WARN/ERR и остановка игры' },
+                    { label: '3. ⚡ Умный авто-тюнер JVM', value: 'tune', description: 'Generational ZGC / Aikar G1GC / Low-RAM под ваше реальное железо' },
+                    { label: '4. 🧬 DNA Diff (сравнение сборок)', value: 'diff', description: 'Diff модов и конфигов + синхронизация недостающих JAR' },
+                    { label: '5. 📡 Server Status Radar', value: 'radar', description: 'SLP-пинг серверов из servers.dat, LAN, MOTD и Quick Play' },
+                    { label: '6. 🔄 Пакетный обновлятор модов', value: 'updates', description: 'Batch Modrinth API + авто-бэкап Time Machine перед обновлением' },
+                    { label: '7. 🗺 NBT-инспектор миров', value: 'worlds', description: 'Чтение level.dat: сид, режим, спавн, версия, перенос в облако' },
+                    { label: '8. 🎨 Пресеты графики и шейдеров', value: 'presets', description: 'Ultra FPS / Balanced / Cinematic / PvP + Iris shaderPack' },
+                    { label: '9. 📦 Коды-рецепты сборок', value: 'recipe', description: 'Экспорт/импорт сборки одной строкой SHIROKIY-PACK-...' },
+                    { label: '10. 🧹 Disk Doctor', value: 'cleanup', description: 'Поиск дублей JAR, старых версий и безопасная очистка кэша/логов' },
+                    { label: 'Назад', value: 'back' },
+                ],
+            });
+            if (!act || act === 'back')
+                return;
+            const pickInst = async (title) => {
+                const list = s.mcCore.getInstances();
+                if (list.length === 0) {
+                    console.log(`\n  ${ui_1.c.yellow}Сборок пока нет.${ui_1.c.reset}`);
+                    await (0, ui_1.pauseScreen)();
+                    return null;
+                }
+                return (0, ui_1.selectMenu)({
+                    title,
+                    items: list.map((it) => ({ label: it.name, badge: loaderBadge(it), value: it })),
+                });
+            };
+            try {
+                if (act === 'floppy') {
+                    await (0, floppy3d_1.runFloppy3DDeck)({
+                        mcCore: s.mcCore,
+                        catalog: s.catalog,
+                        recs: s.recs,
+                        doctor: s.doctor,
+                        onLaunch: launchWithFeedback,
+                    });
+                }
+                else if (act === 'telemetry') {
+                    await (0, telemetry_1.runTelemetryHud)(s.mcCore, s.doctor);
+                }
+                else if (act === 'tune') {
+                    const inst = await pickInst('Авто-тюнер JVM: выберите сборку');
+                    if (!inst)
+                        continue;
+                    const hw = await (0, jvmTuner_1.inspectHostHardware)(s.javaManager);
+                    const mods = s.mcCore.getInstalledContent(inst.id).filter((m) => m.type === 'mod').length;
+                    const profiles = (0, jvmTuner_1.buildJvmProfiles)(inst, mods, hw);
+                    const p = await (0, ui_1.selectMenu)({
+                        title: `JVM-профили для «${inst.name}»`,
+                        subtitle: [`Железо: ${(hw.totalRamMb / 1024).toFixed(1)} ГБ ОЗУ · ${hw.cpuCores} ядер · max Java ${hw.maxJavaMajor}`],
+                        items: profiles.map((pr) => ({ label: pr.name, badge: `${pr.ramMb} МБ`, description: pr.reason, value: pr })),
+                    });
+                    if (p) {
+                        s.mcCore.updateInstance(inst.id, { ramMb: p.ramMb, jvmArgs: p.jvmArgs });
+                        console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Применён профиль «${p.name}» (${p.ramMb} МБ).`);
+                        await (0, ui_1.pauseScreen)();
+                    }
+                }
+                else if (act === 'diff') {
+                    const a = await pickInst('Первая сборка (A)');
+                    if (!a)
+                        continue;
+                    const b = await pickInst('Вторая сборка (B)');
+                    if (!b)
+                        continue;
+                    const rep = (0, dnaDiff_1.diffInstances)(s.mcCore, a.id, b.id);
+                    (0, ui_1.clearScreen)();
+                    (0, ui_1.renderHeader)(`DNA Diff: ${a.name} ↔ ${b.name}`, [
+                        `MC: ${a.mcVersion} vs ${b.mcVersion} · Loader: ${a.loader} vs ${b.loader}`,
+                        `Совпадает: ${rep.identicalCount} · Только A: ${rep.onlyInA.length} · Только B: ${rep.onlyInB.length} · Разные версии: ${rep.versionDiff.length}`,
+                    ]);
+                    for (const m of rep.onlyInA.slice(0, 12))
+                        console.log(`  ${ui_1.c.blue}+A${ui_1.c.reset} ${m.name} ${ui_1.c.dim}(${m.verA || ''})${ui_1.c.reset}`);
+                    for (const m of rep.onlyInB.slice(0, 12))
+                        console.log(`  ${ui_1.c.yellow}+B${ui_1.c.reset} ${m.name} ${ui_1.c.dim}(${m.verB || ''})${ui_1.c.reset}`);
+                    for (const m of rep.versionDiff.slice(0, 12))
+                        console.log(`  ${ui_1.c.red}≠${ui_1.c.reset}  ${m.name}: ${m.verA} vs ${m.verB}`);
+                    if (rep.onlyInA.length > 0 && await (0, ui_1.confirmMenu)(`Скопировать ${rep.onlyInA.length} недостающих модов из «${a.name}» в «${b.name}»?`)) {
+                        const copied = (0, dnaDiff_1.syncMissingModsAToB)(s.mcCore, a.id, b.id);
+                        console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Скопировано файлов: ${copied}`);
+                    }
+                    await (0, ui_1.pauseScreen)();
+                }
+                else if (act === 'radar') {
+                    const inst = await pickInst('Радар серверов: выберите сборку');
+                    if (!inst)
+                        continue;
+                    const saved = (0, serverRadar_1.readServersDat)(inst.dir);
+                    const custom = await (0, ui_1.promptText)('Адрес сервера (пусто — проверить servers.dat)');
+                    (0, ui_1.clearScreen)();
+                    (0, ui_1.renderHeader)('Server Status Radar', [custom || `${inst.name} (${saved.length} серв.)`]);
+                    const targets = custom ? [{ name: custom, ip: custom }] : saved;
+                    if (targets.length === 0) {
+                        console.log(`\n  ${ui_1.c.dim}В servers.dat нет серверов.${ui_1.c.reset}`);
+                        await (0, ui_1.pauseScreen)();
+                        continue;
+                    }
+                    const results = [];
+                    for (const t of targets) {
+                        const r = await (0, serverRadar_1.pingMinecraftServer)(t.ip);
+                        const text = r.online
+                            ? `${ui_1.c.green}● ONLINE${ui_1.c.reset} ${r.latencyMs}мс · ${r.playersOnline}/${r.playersMax} · ${r.motd || ''}`
+                            : `${ui_1.c.red}○ OFFLINE${ui_1.c.reset} ${r.error}`;
+                        results.push({ name: t.name, ip: t.ip, online: r.online, text });
+                        console.log(`  ${t.name} (${t.ip}): ${text}`);
+                    }
+                    const onlinePick = results.find((x) => x.online);
+                    if (onlinePick && await (0, ui_1.confirmMenu)(`Запустить «${inst.name}» сразу на ${onlinePick.ip}?`)) {
+                        await launchWithFeedback(inst.id, onlinePick.ip);
+                    }
+                    else {
+                        await (0, ui_1.pauseScreen)();
+                    }
+                }
+                else if (act === 'updates') {
+                    const inst = await pickInst('Обновление модов: выберите сборку');
+                    if (!inst)
+                        continue;
+                    (0, ui_1.clearScreen)();
+                    (0, ui_1.renderHeader)('Проверка обновлений (Modrinth batch API)...', [inst.name]);
+                    const list = await (0, modUpdater_1.checkModUpdates)(s.mcCore, inst.id);
+                    if (list.length === 0) {
+                        console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Все моды актуальны!`);
+                        await (0, ui_1.pauseScreen)();
+                        continue;
+                    }
+                    console.log(`\n  Найдено обновлений: ${ui_1.c.yellow}${list.length}${ui_1.c.reset}`);
+                    for (const u of list.slice(0, 15)) {
+                        console.log(`  ${ui_1.c.yellow}↑${ui_1.c.reset} ${u.oldFileName} → ${ui_1.c.green}${u.newFileName}${ui_1.c.reset}`);
+                    }
+                    if (await (0, ui_1.confirmMenu)('Создать снимок Time Machine и обновить все моды?')) {
+                        const res = await (0, modUpdater_1.applyModUpdates)(s.mcCore, s.timeMachine, s.mcCore['downloader'], inst.id, list);
+                        console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Обновлено ${res.updated} мод. (бэкап: ${res.snapshotId}).`);
+                    }
+                    await (0, ui_1.pauseScreen)();
+                }
+                else if (act === 'worlds') {
+                    const inst = await pickInst('Инспектор миров (NBT): выберите сборку');
+                    if (!inst)
+                        continue;
+                    const worlds = (0, worldInspector_1.inspectInstanceWorlds)(s.mcCore, inst.id);
+                    if (worlds.length === 0) {
+                        console.log(`\n  ${ui_1.c.dim}В сборке нет миров в папке saves/.${ui_1.c.reset}`);
+                        await (0, ui_1.pauseScreen)();
+                        continue;
+                    }
+                    const w = await (0, ui_1.selectMenu)({
+                        title: `Миры сборки «${inst.name}»`,
+                        items: worlds.map((x) => ({
+                            label: `${x.levelName} (${x.gameMode}${x.hardcore ? ' · HC' : ''})`,
+                            badge: (0, ui_1.formatBytes)(x.sizeBytes),
+                            description: `Сид: ${x.seed} · Спавн: ${x.spawn} · v${x.mcVersion}`,
+                            value: x,
+                        })),
+                    });
+                    if (w) {
+                        const wAct = await (0, ui_1.selectMenu)({
+                            title: w.levelName,
+                            subtitle: [`Сид: ${w.seed} · Спавн: ${w.spawn} · ${w.gameMode}`],
+                            items: [
+                                { label: '↑ Отправить в облако GitHub (0 ₽)', value: 'push' },
+                                { label: '⇄ Раздать другу по P2P (SHIROKIY-SYNC)', value: 'share' },
+                                { label: 'Назад', value: 'back' },
+                            ],
+                        });
+                        if (wAct === 'push') {
+                            const rec = await s.cloudSync.pushWorldToGitHub(inst.id, w.folderName);
+                            console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Выгружен в облако (${rec.tagName}).`);
+                            await (0, ui_1.pauseScreen)();
+                        }
+                        else if (wAct === 'share') {
+                            const sh = await s.cloudSync.shareWorldP2P(inst.id, w.folderName);
+                            console.log(`\n  Код для друга: ${ui_1.c.bold}${ui_1.c.green}${sh.syncCode}${ui_1.c.reset} (${sh.tunnelType})`);
+                            await (0, ui_1.pauseScreen)('Нажмите Enter, чтобы остановить раздачу...');
+                            sh.stop();
+                        }
+                    }
+                }
+                else if (act === 'presets') {
+                    const inst = await pickInst('Пресеты графики: выберите сборку');
+                    if (!inst)
+                        continue;
+                    const p = await (0, ui_1.selectMenu)({
+                        title: `Графика и шейдеры: «${inst.name}»`,
+                        items: [
+                            ...presetEngine_1.GRAPHICS_PRESETS.map((pr) => ({ label: pr.name, description: pr.description, value: pr.id })),
+                            { label: 'Выбрать активный шейдер (Iris)', value: 'shader' },
+                        ],
+                    });
+                    if (p === 'shader') {
+                        const sh = (0, presetEngine_1.listShaderPacks)(inst.dir);
+                        if (sh.packs.length === 0) {
+                            console.log(`\n  ${ui_1.c.dim}В папке shaderpacks/ пока пусто.${ui_1.c.reset}`);
+                            await (0, ui_1.pauseScreen)();
+                        }
+                        else {
+                            const chosen = await (0, ui_1.selectMenu)({
+                                title: `Шейдеры (активен: ${sh.active || 'нет'})`,
+                                items: [
+                                    { label: '(Отключить шейдеры)', value: '' },
+                                    ...sh.packs.map((x) => ({ label: x, value: x })),
+                                ],
+                            });
+                            if (chosen !== null) {
+                                (0, presetEngine_1.setActiveIrisShader)(inst.dir, chosen);
+                                console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Iris обновлён.`);
+                                await (0, ui_1.pauseScreen)();
+                            }
+                        }
+                    }
+                    else if (p) {
+                        const applied = (0, presetEngine_1.applyGraphicsPreset)(inst.dir, p);
+                        console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Пресет «${applied.name}» применён к options.txt.`);
+                        await (0, ui_1.pauseScreen)();
+                    }
+                }
+                else if (act === 'recipe') {
+                    const mode = await (0, ui_1.selectMenu)({
+                        title: 'Коды-рецепты сборок (SHIROKIY-PACK)',
+                        items: [
+                            { label: 'Экспортировать сборку в код', value: 'export' },
+                            { label: 'Создать сборку из кода', value: 'import' },
+                        ],
+                    });
+                    if (mode === 'export') {
+                        const inst = await pickInst('Какую сборку экспортировать?');
+                        if (!inst)
+                            continue;
+                        const { code, recipe } = (0, packRecipe_1.exportPackRecipe)(s.mcCore, inst.id);
+                        (0, ui_1.clearScreen)();
+                        (0, ui_1.renderHeader)(`Рецепт: ${recipe.name}`, [`${recipe.mods.length} модов/паков · Скопируйте строку ниже:`]);
+                        console.log(`\n${ui_1.c.green}${code}${ui_1.c.reset}\n`);
+                        await (0, ui_1.pauseScreen)();
+                    }
+                    else if (mode === 'import') {
+                        const code = await (0, ui_1.promptText)('Вставьте код SHIROKIY-PACK-...');
+                        if (!code)
+                            continue;
+                        const res = await (0, packRecipe_1.importPackRecipe)(s.mcCore, s.catalog, code);
+                        console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Создана «${res.instance.name}»: установлено ${res.installed}, пропущено ${res.skipped}.`);
+                        await (0, ui_1.pauseScreen)();
+                    }
+                }
+                else if (act === 'cleanup') {
+                    (0, ui_1.clearScreen)();
+                    (0, ui_1.renderHeader)('Disk Doctor', ['Анализ диска...']);
+                    const rep = await (0, diskDoctor_1.auditLauncherDisk)(s.store, s.mcCore);
+                    console.log(`\n  Кэш: ${(0, ui_1.formatBytes)(rep.cacheBytes)} · Логи: ${(0, ui_1.formatBytes)(rep.logsBytes)} · Краши: ${(0, ui_1.formatBytes)(rep.crashReportsBytes)}`);
+                    console.log(`  Неиспользуемых версий: ${rep.orphanedVersions.length} · Групп дублей JAR: ${rep.duplicateModGroups.length}`);
+                    console.log(`  Можно безопасно очистить: ${ui_1.c.blue}${(0, ui_1.formatBytes)(rep.totalReclaimableBytes)}${ui_1.c.reset}\n`);
+                    if (rep.cacheBytes + rep.logsBytes + rep.crashReportsBytes > 0 && await (0, ui_1.confirmMenu)('Очистить кэш, логи и краш-репорты? (миры и конфиги не трогаем)')) {
+                        const res = (0, diskDoctor_1.cleanSafeGarbage)(s.store, s.mcCore);
+                        console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Освобождено ${(0, ui_1.formatBytes)(res.freedBytes)}.`);
+                    }
+                    await (0, ui_1.pauseScreen)();
+                }
+            }
+            catch (err) {
+                console.log(`\n  ${ui_1.c.red}✗${ui_1.c.reset} ${err.message}`);
+                await (0, ui_1.pauseScreen)();
+            }
+        }
+    };
     // ================= Main Hub Loop =================
     while (true) {
         const acc = s.authManager.getActiveAccount();
@@ -1071,7 +1493,7 @@ async function runTui(s) {
                 value: 'quick_play',
             });
         }
-        menuItems.push({ label: '★ Главная и рекомендации («Для вас»)', value: 'home', description: 'Персональные подборки модов и сборок по вашим интересам' }, { label: `▤ Мои сборки (${instances.length})`, value: 'instances', description: 'Создание, импорт Prism/MRPACK/CF, Auto-Heal, Auto-Bisect, Time Machine, Rust' }, { label: '🧭 Каталог (Modrinth & CurseForge)', value: 'catalog', description: 'Поиск модов/сборок/шейдеров с автоустановкой зависимостей' }, { label: '🌐 Игра с друзьями (Co-op / P2P)', value: 'coop', badge: coopSt.mode !== 'idle' ? `${ui_1.c.green}${coopSt.inviteCode}${ui_1.c.reset}` : undefined }, { label: '👤 Аккаунты и скины', value: 'accounts', description: 'Оффлайн-скины, Ely.by, Microsoft' }, { label: '⚙ Настройки и Java', value: 'settings', description: 'Portable Java 8/17/21/25, RAM, пути и API' }, { label: '⌨ Режим команд (REPL)', value: 'repl', description: 'Слэш-команды (/ls, /play, /health, /migrate...)' }, { label: '✕ Выход', value: 'exit' });
+        menuItems.push({ label: '💾 3D-дискеты (Ретро-ПК)', value: 'floppy3d', description: 'Крутить сборки в 3D, смотреть моды, вставлять дискету в компьютер и жать Play' }, { label: '⚡ Killer-фичи (10 инструментов)', value: 'killer_hub', description: 'Телеметрия, авто-тюнер JVM, DNA Diff, радар серверов, NBT, апдейтер, пресеты' }, { label: '★ Главная и рекомендации («Для вас»)', value: 'home', description: 'Персональные подборки модов и сборок по вашим интересам' }, { label: `▤ Мои сборки (${instances.length})`, value: 'instances', description: 'Создание, импорт Prism/MRPACK/CF, Auto-Heal, Auto-Bisect, Time Machine, Rust' }, { label: '🧭 Каталог (Modrinth & CurseForge)', value: 'catalog', description: 'Поиск модов/сборок/шейдеров с автоустановкой зависимостей' }, { label: '🌐 Игра с друзьями (Co-op / P2P)', value: 'coop', badge: coopSt.mode !== 'idle' ? `${ui_1.c.green}${coopSt.inviteCode}${ui_1.c.reset}` : undefined }, { label: '☁ Облачная синхронизация миров (GitHub / P2P)', value: 'cloud_sync', description: 'Бесплатное сохранение и перенос миров (0 ₽, без своего сервера)' }, { label: '👤 Аккаунты и скины', value: 'accounts', description: 'Оффлайн-скины, Ely.by, Microsoft' }, { label: '⚙ Настройки и Java', value: 'settings', description: 'Portable Java 8/17/21/25, RAM, пути и API' }, { label: '⌨ Режим команд (REPL)', value: 'repl', description: 'Слэш-команды (/ls, /play, /health, /migrate...)' }, { label: '✕ Выход', value: 'exit' });
         const pick = await (0, ui_1.selectMenu)({
             title: 'SHIROKIY LAUNCHER TUI',
             subtitle: [
@@ -1087,6 +1509,18 @@ async function runTui(s) {
         if (pick === 'quick_play' && last) {
             await launchWithFeedback(last.id);
         }
+        else if (pick === 'floppy3d') {
+            await (0, floppy3d_1.runFloppy3DDeck)({
+                mcCore: s.mcCore,
+                catalog: s.catalog,
+                recs: s.recs,
+                doctor: s.doctor,
+                onLaunch: launchWithFeedback,
+            });
+        }
+        else if (pick === 'killer_hub') {
+            await openKillerHub();
+        }
         else if (pick === 'home') {
             await openRecommendations();
         }
@@ -1098,6 +1532,9 @@ async function runTui(s) {
         }
         else if (pick === 'coop') {
             await openCoop();
+        }
+        else if (pick === 'cloud_sync') {
+            await openCloudSync();
         }
         else if (pick === 'accounts') {
             await openAccounts();

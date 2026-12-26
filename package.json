@@ -1,6 +1,6 @@
 {
   "name": "shirokiy-launcher-cli",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Shirokiy Launcher CLI & TUI — interactive Minecraft launcher (Java, Fabric, NeoForge, Forge, Quilt, Rust, Bedrock, Modrinth, Auto-Heal, Time Machine, Co-op) for any terminal",
   "license": "MIT",
   "author": "Shirokiy Team",

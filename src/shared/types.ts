@@ -126,6 +126,20 @@ export interface LauncherSettings {
   boreServer: string;
   borePort: number;
   showSnapshots: boolean;
+  githubSyncToken?: string;
+  githubSyncRepo?: string;
+}
+
+export interface CloudWorldRecord {
+  slug: string;
+  worldName: string;
+  instanceName: string;
+  mcVersion: string;
+  sizeBytes: number;
+  sha256: string;
+  updatedAt: string;
+  downloadUrl?: string;
+  tagName?: string;
 }
 
 export interface McVersionSummary {
