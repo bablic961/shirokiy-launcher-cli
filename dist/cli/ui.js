@@ -1,0 +1,344 @@
+"use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.c = void 0;
+exports.clearScreen = clearScreen;
+exports.hideCursor = hideCursor;
+exports.showCursor = showCursor;
+exports.renderHeader = renderHeader;
+exports.formatBytes = formatBytes;
+exports.renderDownloadProgress = renderDownloadProgress;
+exports.selectMenu = selectMenu;
+exports.promptText = promptText;
+exports.confirmMenu = confirmMenu;
+exports.pauseScreen = pauseScreen;
+const node_readline_1 = __importDefault(require("node:readline"));
+exports.c = {
+    reset: '\x1b[0m',
+    bold: '\x1b[1m',
+    dim: '\x1b[2m',
+    inverse: '\x1b[7m',
+    green: '\x1b[38;2;27;217;106m',
+    greenBg: '\x1b[48;2;27;217;106m',
+    darkText: '\x1b[38;2;6;20;12m',
+    panelBg: '\x1b[48;2;28;31;39m',
+    blue: '\x1b[38;2;91;156;246m',
+    yellow: '\x1b[38;2;229;169;59m',
+    red: '\x1b[38;2;239;83;80m',
+    gray: '\x1b[38;2;124;130;145m',
+    white: '\x1b[97m',
+};
+function clearScreen() {
+    if (process.stdout.isTTY) {
+        process.stdout.write('\x1b[2J\x1b[H');
+    }
+}
+function hideCursor() {
+    if (process.stdout.isTTY)
+        process.stdout.write('\x1b[?25l');
+}
+function showCursor() {
+    if (process.stdout.isTTY)
+        process.stdout.write('\x1b[?25h');
+}
+function renderHeader(title, subtitle, statusRight) {
+    const width = Math.min(Math.max(process.stdout.columns || 80, 56), 92);
+    const inner = width - 2;
+    const bar = '─'.repeat(inner);
+    console.log(`${exports.c.green}╭${bar}╮${exports.c.reset}`);
+    const rightStr = statusRight ? `  ${exports.c.dim}${statusRight}${exports.c.reset}` : '';
+    console.log(`${exports.c.green}│${exports.c.reset}  ${exports.c.bold}${exports.c.white}${title}${exports.c.reset}${rightStr}`);
+    if (subtitle && subtitle.length > 0) {
+        for (const line of subtitle) {
+            console.log(`${exports.c.green}│${exports.c.reset}  ${exports.c.dim}${line}${exports.c.reset}`);
+        }
+    }
+    console.log(`${exports.c.green}╰${bar}╯${exports.c.reset}`);
+}
+function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0)
+        return '0 МБ';
+    const mb = bytes / 1048576;
+    if (mb >= 1024)
+        return `${(mb / 1024).toFixed(2)} ГБ`;
+    if (mb >= 1)
+        return `${mb.toFixed(1)} МБ`;
+    return `${Math.max(1, Math.round(bytes / 1024))} КБ`;
+}
+let lastProgressLen = 0;
+function renderDownloadProgress(p) {
+    const pct = p.totalBytes > 1
+        ? Math.min(100, Math.round((p.downloadedBytes / p.totalBytes) * 100))
+        : p.totalFiles > 0
+            ? Math.min(100, Math.round((p.completedFiles / p.totalFiles) * 100))
+            : 0;
+    if (p.status === 'done') {
+        const clear = ' '.repeat(Math.max(lastProgressLen, 72));
+        process.stdout.write(`\r${clear}\r${exports.c.green}✓${exports.c.reset} ${exports.c.white}${p.title}${exports.c.reset} ${exports.c.dim}— готово${exports.c.reset}\n`);
+        lastProgressLen = 0;
+        return;
+    }
+    if (p.status === 'error' || p.status === 'cancelled') {
+        const clear = ' '.repeat(Math.max(lastProgressLen, 72));
+        process.stdout.write(`\r${clear}\r${exports.c.red}✗${exports.c.reset} ${p.title}: ${p.error || p.phase}\n`);
+        lastProgressLen = 0;
+        return;
+    }
+    const barWidth = 18;
+    const filled = Math.round((pct / 100) * barWidth);
+    const bar = `${exports.c.green}${'█'.repeat(filled)}${exports.c.gray}${'░'.repeat(Math.max(0, barWidth - filled))}${exports.c.reset}`;
+    const speed = p.speedBytesPerSec > 0 ? ` · ${(p.speedBytesPerSec / 1048576).toFixed(1)} МБ/с` : '';
+    const bytes = p.totalBytes > 1 ? ` ${formatBytes(p.downloadedBytes)}/${formatBytes(p.totalBytes)}` : '';
+    const line = `[${bar}] ${String(pct).padStart(3)}% ${p.phase}${bytes}${speed}`;
+    process.stdout.write(`\r${line}`);
+    lastProgressLen = line.length;
+}
+function selectMenu(config) {
+    const { items, allowBack = true } = config;
+    const selectableIndices = items
+        .map((it, idx) => (it.separator ? -1 : idx))
+        .filter((i) => i !== -1);
+    if (selectableIndices.length === 0) {
+        return Promise.resolve(null);
+    }
+    // Fallback for non-TTY execution
+    if (!process.stdin.isTTY) {
+        return Promise.resolve(items[selectableIndices[0]].value);
+    }
+    let cursorPos = 0;
+    if (config.initialIndex !== undefined) {
+        const found = selectableIndices.indexOf(config.initialIndex);
+        if (found !== -1)
+            cursorPos = found;
+    }
+    const maxVisible = Math.max(8, (process.stdout.rows || 28) - (config.subtitle?.length || 0) - (config.footerLines?.length || 0) - 9);
+    return new Promise((resolve) => {
+        let settled = false;
+        node_readline_1.default.emitKeypressEvents(process.stdin);
+        const wasRaw = Boolean(process.stdin.isRaw);
+        process.stdin.setRawMode(true);
+        process.stdin.resume();
+        hideCursor();
+        const draw = () => {
+            clearScreen();
+            renderHeader(config.title, config.subtitle, config.statusRight);
+            console.log('');
+            const activeIdx = selectableIndices[cursorPos];
+            let start = Math.max(0, activeIdx - Math.floor(maxVisible / 2));
+            if (start + maxVisible > items.length) {
+                start = Math.max(0, items.length - maxVisible);
+            }
+            const end = Math.min(items.length, start + maxVisible);
+            if (start > 0) {
+                console.log(`  ${exports.c.gray}▲ ещё ${start} выше...${exports.c.reset}`);
+            }
+            for (let i = start; i < end; i++) {
+                const item = items[i];
+                if (item.separator) {
+                    console.log(`\n  ${exports.c.dim}${exports.c.gray}── ${item.label} ──${exports.c.reset}`);
+                    continue;
+                }
+                const selected = i === activeIdx;
+                const hotkeyNum = selectableIndices.indexOf(i) + 1;
+                const numHint = hotkeyNum >= 1 && hotkeyNum <= 9 ? `${hotkeyNum}` : ' ';
+                const badgeStr = item.badge ? `  ${exports.c.dim}[${exports.c.reset}${item.badge}${exports.c.dim}]${exports.c.reset}` : '';
+                if (selected) {
+                    console.log(`  ${exports.c.green}▸${exports.c.reset} ${exports.c.panelBg}${exports.c.bold}${exports.c.white} ${numHint}  ${item.label} ${exports.c.reset}${badgeStr}`);
+                    if (item.description) {
+                        console.log(`       ${exports.c.green}${item.description}${exports.c.reset}`);
+                    }
+                }
+                else {
+                    console.log(`    ${exports.c.gray}${numHint}${exports.c.reset}  ${exports.c.white}${item.label}${exports.c.reset}${badgeStr}`);
+                }
+            }
+            if (end < items.length) {
+                console.log(`  ${exports.c.gray}▼ ещё ${items.length - end} ниже...${exports.c.reset}`);
+            }
+            if (config.footerLines && config.footerLines.length > 0) {
+                console.log('');
+                for (const fl of config.footerLines) {
+                    console.log(`  ${fl}`);
+                }
+            }
+            console.log('');
+            const defaultHint = allowBack
+                ? '↑/↓ или W/S — выбор · 1–9 — быстро · Enter — открыть · Esc/Q — назад'
+                : '↑/↓ или W/S — выбор · 1–9 — быстро · Enter — открыть';
+            console.log(`  ${exports.c.gray}${config.hint || defaultHint}${exports.c.reset}`);
+        };
+        const cleanup = () => {
+            process.stdin.removeListener('keypress', onKey);
+            showCursor();
+            try {
+                process.stdin.setRawMode(wasRaw);
+            }
+            catch {
+                // Ignore teardown error
+            }
+        };
+        const finish = (val) => {
+            if (settled)
+                return;
+            settled = true;
+            cleanup();
+            resolve(val);
+        };
+        const onKey = (str, key) => {
+            if (key.ctrl && key.name === 'c') {
+                cleanup();
+                clearScreen();
+                process.exit(0);
+            }
+            if (key.name === 'up' || key.name === 'w' || key.name === 'k') {
+                cursorPos = (cursorPos - 1 + selectableIndices.length) % selectableIndices.length;
+                draw();
+                return;
+            }
+            if (key.name === 'down' || key.name === 's' || key.name === 'j') {
+                cursorPos = (cursorPos + 1) % selectableIndices.length;
+                draw();
+                return;
+            }
+            if (key.name === 'home') {
+                cursorPos = 0;
+                draw();
+                return;
+            }
+            if (key.name === 'end') {
+                cursorPos = selectableIndices.length - 1;
+                draw();
+                return;
+            }
+            if (key.name === 'pageup') {
+                cursorPos = Math.max(0, cursorPos - 6);
+                draw();
+                return;
+            }
+            if (key.name === 'pagedown') {
+                cursorPos = Math.min(selectableIndices.length - 1, cursorPos + 6);
+                draw();
+                return;
+            }
+            if (key.name === 'return' || key.name === 'enter') {
+                finish(items[selectableIndices[cursorPos]].value);
+                return;
+            }
+            if (allowBack && (key.name === 'escape' || key.name === 'backspace' || key.name === 'q')) {
+                finish(null);
+                return;
+            }
+            if (str && /^[1-9]$/.test(str)) {
+                const idx = parseInt(str, 10) - 1;
+                if (idx >= 0 && idx < selectableIndices.length) {
+                    finish(items[selectableIndices[idx]].value);
+                }
+            }
+        };
+        process.stdin.on('keypress', onKey);
+        draw();
+    });
+}
+function promptText(label, defaultValue = '', mask = false) {
+    if (!process.stdin.isTTY)
+        return Promise.resolve(defaultValue || null);
+    showCursor();
+    return new Promise((resolve) => {
+        let buffer = defaultValue;
+        const render = () => {
+            const shown = mask ? '*'.repeat(buffer.length) : buffer;
+            process.stdout.write(`\r\x1b[2K  ${exports.c.green}?${exports.c.reset} ${exports.c.white}${label}:${exports.c.reset} ${shown}`);
+        };
+        node_readline_1.default.emitKeypressEvents(process.stdin);
+        const wasRaw = Boolean(process.stdin.isRaw);
+        process.stdin.setRawMode(true);
+        process.stdin.resume();
+        const cleanup = () => {
+            process.stdin.removeListener('keypress', onKey);
+            try {
+                process.stdin.setRawMode(wasRaw);
+            }
+            catch {
+                // ignore
+            }
+            process.stdout.write('\n');
+        };
+        const onKey = (str, key) => {
+            if (key.ctrl && key.name === 'c') {
+                cleanup();
+                process.exit(0);
+            }
+            if (key.name === 'escape') {
+                cleanup();
+                resolve(null);
+                return;
+            }
+            if (key.name === 'return' || key.name === 'enter') {
+                cleanup();
+                resolve(buffer.trim());
+                return;
+            }
+            if (key.name === 'backspace') {
+                buffer = buffer.slice(0, -1);
+                render();
+                return;
+            }
+            if (key.ctrl && key.name === 'u') {
+                buffer = '';
+                render();
+                return;
+            }
+            if (str && !key.ctrl && !key.meta && str.charCodeAt(0) >= 32) {
+                buffer += str;
+                render();
+            }
+        };
+        process.stdin.on('keypress', onKey);
+        render();
+    });
+}
+async function confirmMenu(title, detail, yesLabel = 'Да', noLabel = 'Нет') {
+    const res = await selectMenu({
+        title,
+        subtitle: detail ? [detail] : undefined,
+        items: [
+            { label: yesLabel, value: true },
+            { label: noLabel, value: false },
+        ],
+    });
+    return res === true;
+}
+function pauseScreen(message = 'Нажмите Enter или Esc, чтобы продолжить...') {
+    if (!process.stdin.isTTY)
+        return Promise.resolve();
+    console.log('');
+    console.log(`  ${exports.c.gray}${message}${exports.c.reset}`);
+    return new Promise((resolve) => {
+        node_readline_1.default.emitKeypressEvents(process.stdin);
+        const wasRaw = Boolean(process.stdin.isRaw);
+        process.stdin.setRawMode(true);
+        process.stdin.resume();
+        const onKey = (_str, key) => {
+            if (key.ctrl && key.name === 'c') {
+                try {
+                    process.stdin.setRawMode(wasRaw);
+                }
+                catch {
+                    // ignore
+                }
+                process.exit(0);
+            }
+            process.stdin.removeListener('keypress', onKey);
+            try {
+                process.stdin.setRawMode(wasRaw);
+            }
+            catch {
+                // ignore
+            }
+            resolve();
+        };
+        process.stdin.on('keypress', onKey);
+    });
+}

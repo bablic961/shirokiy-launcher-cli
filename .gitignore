@@ -1,0 +1,8 @@
+node_modules/
+.tmp/
+*.log
+.DS_Store
+release-stage/
+shirokiy-launcher-cli-bundle.zip
+shirokiy-launcher-cli-bundle.tar.gz
+SHA256SUMS.txt

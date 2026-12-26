@@ -1,0 +1,41 @@
+{
+  "name": "shirokiy-launcher-cli",
+  "version": "1.0.0",
+  "description": "Shirokiy Launcher CLI & TUI — interactive Minecraft launcher (Java, Fabric, NeoForge, Forge, Quilt, Rust, Bedrock, Modrinth, Auto-Heal, Time Machine, Co-op) for any terminal",
+  "license": "MIT",
+  "author": "Shirokiy Team",
+  "main": "dist/cli/index.js",
+  "bin": {
+    "shirokiy-mc": "bin/shirokiy-mc.js",
+    "shirokiy-launcher": "bin/shirokiy-mc.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node bin/shirokiy-mc.js"
+  },
+  "dependencies": {
+    "adm-zip": "^0.5.16"
+  },
+  "devDependencies": {
+    "@types/adm-zip": "^0.5.7",
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bablic961/shirokiy-launcher-cli.git"
+  },
+  "homepage": "https://github.com/bablic961/shirokiy-launcher-cli",
+  "bugs": {
+    "url": "https://github.com/bablic961/shirokiy-launcher-cli/issues"
+  }
+}

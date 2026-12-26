@@ -1,0 +1,476 @@
+export type LoaderType = 'vanilla' | 'fabric' | 'forge' | 'neoforge' | 'quilt' | 'rust' | 'bedrock';
+export type AccountType = 'offline' | 'microsoft' | 'elyby' | 'custom';
+export type ContentCategory = 'mod' | 'modpack' | 'resourcepack' | 'shader' | 'world';
+export type CatalogSource = 'all' | 'modrinth' | 'curseforge';
+export type JavaMajor = 8 | 17 | 21 | 25;
+
+export interface SkinConfig {
+  model: 'default' | 'slim';
+  localPath?: string;
+  capePath?: string;
+  source?: 'local' | 'elyby' | 'mojang';
+  previewDataUrl?: string;
+  updatedAt: string;
+}
+
+export interface Account {
+  id: string;
+  type: AccountType;
+  username: string;
+  uuid: string;
+  accessToken: string;
+  refreshToken?: string;
+  expiresAt?: number;
+  authServerUrl?: string;
+  avatarUrl?: string;
+  skin?: SkinConfig;
+  active: boolean;
+}
+
+export interface JavaInstallation {
+  path: string;
+  javawPath: string;
+  version: string;
+  major: number;
+  arch: string;
+  vendor: string;
+  source: 'system' | 'managed';
+}
+
+export interface InstalledContentItem {
+  id: string;
+  source: 'modrinth' | 'curseforge' | 'local';
+  projectId: string;
+  versionId: string;
+  slug: string;
+  name: string;
+  type: ContentCategory;
+  fileName: string;
+  versionNumber: string;
+  iconUrl?: string;
+  categories: string[];
+  enabled: boolean;
+  installedAt: string;
+}
+
+export interface RustClientRelease {
+  id: 'horizon' | 'pomme';
+  repo: string;
+  name: string;
+  tag: string;
+  downloadUrl: string;
+  fileName: string;
+  sha256Url?: string;
+  description: string;
+}
+
+export interface RustMigrationItem {
+  fileName: string;
+  name: string;
+  status: 'builtin' | 'asset' | 'incompatible';
+  note: string;
+}
+
+export interface RustMigrationResult {
+  instance: InstanceConfig;
+  copiedWorlds: number;
+  copiedResourcePacks: number;
+  copiedShaderPacks: number;
+  copiedServersDat: boolean;
+  items: RustMigrationItem[];
+  summary: {
+    builtinCount: number;
+    incompatibleCount: number;
+  };
+}
+
+export interface InstanceConfig {
+  id: string;
+  name: string;
+  mcVersion: string;
+  loader: LoaderType;
+  loaderVersion: string;
+  ramMb: number;
+  jvmArgs: string;
+  javaPath?: string;
+  nativeExecutablePath?: string;
+  nativeArgs?: string;
+  rustClientId?: 'horizon' | 'pomme' | 'custom';
+  rustRepo?: string;
+  iconColor: string;
+  createdAt: string;
+  lastPlayedAt?: string;
+  playCount: number;
+  dir: string;
+  description?: string;
+}
+
+export interface LaunchHistoryEntry {
+  instanceId: string;
+  instanceName: string;
+  mcVersion: string;
+  loader: LoaderType;
+  launchedAt: string;
+  exitCode?: number;
+  durationSec?: number;
+}
+
+export interface LauncherSettings {
+  dataDir: string;
+  defaultRamMb: number;
+  defaultJvmArgs: string;
+  curseforgeApiKey: string;
+  microsoftClientId: string;
+  closeBehavior: 'keep' | 'minimize';
+  concurrentDownloads: number;
+  boreServer: string;
+  borePort: number;
+  showSnapshots: boolean;
+}
+
+export interface McVersionSummary {
+  id: string;
+  type: 'release' | 'snapshot' | 'old_beta' | 'old_alpha';
+  releaseTime: string;
+}
+
+export interface DownloadTaskProgress {
+  taskId: string;
+  title: string;
+  phase: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  completedFiles: number;
+  totalFiles: number;
+  speedBytesPerSec: number;
+  status: 'active' | 'done' | 'error' | 'cancelled';
+  error?: string;
+}
+
+export interface GameLogEntry {
+  instanceId: string;
+  timestamp: string;
+  level: 'INFO' | 'WARN' | 'ERROR' | 'FATAL' | 'DEBUG';
+  line: string;
+}
+
+export type RepairActionType =
+  | 'disable_mod'
+  | 'remove_mod'
+  | 'install_mod_by_query'
+  | 'resolve_deps'
+  | 'increase_ram'
+  | 'install_java'
+  | 'start_bisect';
+
+export interface RepairAction {
+  id: string;
+  type: RepairActionType;
+  label: string;
+  description: string;
+  payload?: {
+    fileName?: string;
+    modQuery?: string;
+    ramMb?: number;
+    javaMajor?: JavaMajor;
+  };
+}
+
+export interface HealthIssue {
+  id: string;
+  severity: 'error' | 'warn';
+  title: string;
+  detail: string;
+  action?: RepairAction;
+}
+
+export interface HealthReport {
+  ok: boolean;
+  scannedMods: number;
+  issues: HealthIssue[];
+  scannedAt: string;
+}
+
+export interface CrashAnalysisResult {
+  summary: string;
+  cause: string;
+  severity: 'low' | 'medium' | 'high';
+  suggestions: string[];
+  matchedLines: string[];
+  culpritFiles: string[];
+  sourceFile?: string;
+  actions: RepairAction[];
+}
+
+export interface BisectSession {
+  instanceId: string;
+  status: 'active' | 'found' | 'cancelled';
+  step: number;
+  estimatedTotalSteps: number;
+  totalInitialMods: number;
+  suspects: string[];
+  activeHalf: string[];
+  shelvedHalf: string[];
+  culprit?: string;
+  message: string;
+}
+
+export interface SnapshotSummary {
+  id: string;
+  label: string;
+  createdAt: string;
+  modCount: number;
+  enabledModCount: number;
+  includesWorlds: boolean;
+  sizeBytes: number;
+}
+
+export interface SnapshotDiff {
+  snapshotId: string;
+  addedMods: string[];
+  removedMods: string[];
+  toggledMods: { fileName: string; from: boolean; to: boolean }[];
+}
+
+export interface CatalogItem {
+  id: string;
+  source: 'modrinth' | 'curseforge';
+  projectId: string;
+  slug: string;
+  title: string;
+  description: string;
+  author: string;
+  iconUrl?: string;
+  categories: string[];
+  downloads: number;
+  updatedAt: string;
+  type: ContentCategory;
+  loaders: string[];
+  gameVersions: string[];
+  score?: number;
+  reason?: string;
+}
+
+export interface CatalogSearchParams {
+  query: string;
+  source: CatalogSource;
+  type: ContentCategory;
+  mcVersion?: string;
+  loader?: LoaderType;
+  category?: string;
+  limit?: number;
+  offset?: number;
+  sort?: 'relevance' | 'downloads' | 'updated';
+}
+
+export interface CatalogSearchResult {
+  items: CatalogItem[];
+  total: number;
+  sourceWarnings: string[];
+}
+
+export interface SynergySuggestion {
+  key: string;
+  title: string;
+  description: string;
+  reason: string;
+  source: 'modrinth';
+  projectId: string;
+  slug: string;
+  iconUrl?: string;
+  categories: string[];
+  type: ContentCategory;
+}
+
+export interface PlayerProfileSummary {
+  topTags: { tag: string; label: string; score: number }[];
+  totalInstances: number;
+  totalMods: number;
+  totalLaunches: number;
+  preferredLoader: LoaderType;
+  preferredMcVersion: string;
+}
+
+export interface RecommendationsPayload {
+  profile: PlayerProfileSummary;
+  forYou: CatalogItem[];
+  trendingPacks: CatalogItem[];
+  warnings: string[];
+}
+
+export interface LanWorldInfo {
+  motd: string;
+  port: number;
+  lastSeen: number;
+}
+
+export interface RoomMetadata {
+  roomName: string;
+  hostName: string;
+  mcVersion: string;
+  loader: LoaderType;
+  mods: string[];
+  createdAt: string;
+}
+
+export interface CompatibilityReport {
+  versionMatch: boolean;
+  loaderMatch: boolean;
+  hostMcVersion: string;
+  clientMcVersion: string;
+  hostLoader: LoaderType;
+  clientLoader: LoaderType;
+  missingMods: string[];
+  extraMods: string[];
+  compatible: boolean;
+}
+
+export interface CoopSessionStatus {
+  mode: 'idle' | 'hosting' | 'joined';
+  inviteCode?: string;
+  endpointHost?: string;
+  endpointPort?: number;
+  tunnelType?: 'bore' | 'lan';
+  localPort?: number;
+  mcLanPort?: number;
+  peersConnected: number;
+  bytesSent: number;
+  bytesReceived: number;
+  metadata?: RoomMetadata;
+  message?: string;
+  error?: string;
+}
+
+export interface InstallResult {
+  installed: InstalledContentItem[];
+  dependenciesInstalled: number;
+  dependencyNames: string[];
+  warnings: string[];
+}
+
+export interface JoinRoomResult {
+  status: CoopSessionStatus;
+  compatibility: CompatibilityReport;
+  serversDatUpdated: boolean;
+}
+
+export interface ShirokiyAPI {
+  // App & window
+  windowMinimize: () => Promise<void>;
+  windowMaximize: () => Promise<void>;
+  windowClose: () => Promise<void>;
+  openPath: (targetPath: string) => Promise<void>;
+  pickFile: (filters: { name: string; extensions: string[] }[]) => Promise<string | null>;
+  pickDirectory: () => Promise<string | null>;
+
+  // Settings & System
+  getSettings: () => Promise<LauncherSettings>;
+  updateSettings: (partial: Partial<LauncherSettings>) => Promise<LauncherSettings>;
+  getSystemMemoryMb: () => Promise<number>;
+  getHistory: () => Promise<LaunchHistoryEntry[]>;
+
+  // Java
+  detectJava: () => Promise<JavaInstallation[]>;
+  installJava: (major: JavaMajor) => Promise<JavaInstallation>;
+
+  // Accounts
+  getAccounts: () => Promise<Account[]>;
+  addOfflineAccount: (username: string) => Promise<Account>;
+  loginMicrosoft: () => Promise<Account>;
+  addYggdrasilAccount: (params: {
+    type: 'elyby' | 'custom';
+    serverUrl: string;
+    username: string;
+    password: string;
+  }) => Promise<Account>;
+  setActiveAccount: (id: string) => Promise<Account[]>;
+  removeAccount: (id: string) => Promise<Account[]>;
+  setAccountSkinFromFile: (accountId: string, filePath: string, model: 'default' | 'slim') => Promise<Account>;
+  setAccountSkinFromDataUrl: (accountId: string, dataUrl: string, model: 'default' | 'slim') => Promise<Account>;
+  setAccountCapeFromFile: (accountId: string, filePath: string) => Promise<Account>;
+  fetchAccountSkinByUsername: (accountId: string, source: 'elyby' | 'mojang', targetUsername: string) => Promise<Account>;
+  clearAccountSkin: (accountId: string) => Promise<Account>;
+
+  // Instances & MC Core
+  getInstances: () => Promise<InstanceConfig[]>;
+  createInstance: (params: {
+    name: string;
+    mcVersion: string;
+    loader: LoaderType;
+    loaderVersion?: string;
+    ramMb?: number;
+    jvmArgs?: string;
+    nativeExecutablePath?: string;
+    nativeArgs?: string;
+    rustClientId?: 'horizon' | 'pomme' | 'custom';
+    rustRepo?: string;
+    iconColor?: string;
+    description?: string;
+  }) => Promise<InstanceConfig>;
+  updateInstance: (id: string, partial: Partial<InstanceConfig>) => Promise<InstanceConfig>;
+  deleteInstance: (id: string) => Promise<void>;
+  getMcVersions: (includeSnapshots?: boolean) => Promise<McVersionSummary[]>;
+  getLoaderVersions: (mcVersion: string, loader: LoaderType) => Promise<string[]>;
+  getInstalledContent: (instanceId: string) => Promise<InstalledContentItem[]>;
+  toggleInstalledContent: (instanceId: string, itemId: string, enabled: boolean) => Promise<InstalledContentItem[]>;
+  removeInstalledContent: (instanceId: string, itemId: string) => Promise<InstalledContentItem[]>;
+  resolveMissingDependencies: (instanceId: string) => Promise<InstallResult>;
+  launchInstance: (
+    instanceId: string,
+    options?: { quickPlayServer?: string }
+  ) => Promise<{ pid: number; instanceId: string }>;
+  killInstance: (instanceId: string) => Promise<void>;
+  getRunningInstances: () => Promise<string[]>;
+  getInstanceLogs: (instanceId: string) => Promise<GameLogEntry[]>;
+  analyzeCrash: (instanceId: string) => Promise<CrashAnalysisResult>;
+  runHealthCheck: (instanceId: string) => Promise<HealthReport>;
+  applyRepairAction: (instanceId: string, action: RepairAction) => Promise<{ ok: boolean; message: string }>;
+  getBisectSession: (instanceId: string) => Promise<BisectSession | null>;
+  startBisect: (instanceId: string) => Promise<BisectSession>;
+  stepBisect: (instanceId: string, crashed: boolean) => Promise<BisectSession>;
+  finishBisectDisableCulprit: (instanceId: string) => Promise<{ message: string }>;
+  cancelBisect: (instanceId: string) => Promise<{ message: string }>;
+  listSnapshots: (instanceId: string) => Promise<SnapshotSummary[]>;
+  createSnapshot: (instanceId: string, label: string, includeWorlds: boolean) => Promise<SnapshotSummary>;
+  diffSnapshot: (instanceId: string, snapshotId: string) => Promise<SnapshotDiff>;
+  restoreSnapshot: (instanceId: string, snapshotId: string, restoreWorlds: boolean) => Promise<{ message: string }>;
+  deleteSnapshot: (instanceId: string, snapshotId: string) => Promise<SnapshotSummary[]>;
+  checkBedrockInstalled: () => Promise<{ installed: boolean; version?: string }>;
+  launchBedrockEdition: () => Promise<{ ok: boolean; message: string }>;
+  fetchRustClientReleases: () => Promise<RustClientRelease[]>;
+  installRustClient: (instanceId: string) => Promise<InstanceConfig>;
+  migrateInstanceToRust: (instanceId: string, target: 'horizon' | 'pomme') => Promise<RustMigrationResult>;
+  cancelTask: (taskId: string) => Promise<void>;
+
+  // Catalog & Import
+  searchCatalog: (params: CatalogSearchParams) => Promise<CatalogSearchResult>;
+  installCatalogItem: (instanceId: string, item: CatalogItem) => Promise<InstallResult>;
+  installModpackAsInstance: (item: CatalogItem) => Promise<InstanceConfig>;
+  importModpackFile: (filePath: string) => Promise<InstanceConfig>;
+
+  // Recommendations
+  getRecommendations: (targetInstanceId?: string) => Promise<RecommendationsPayload>;
+  getInstanceSynergy: (instanceId: string) => Promise<SynergySuggestion[]>;
+  installSynergyItem: (instanceId: string, item: SynergySuggestion) => Promise<InstallResult>;
+
+  // Co-op / P2P
+  getLanWorlds: () => Promise<LanWorldInfo[]>;
+  getCoopStatus: () => Promise<CoopSessionStatus>;
+  hostCoopRoom: (params: {
+    instanceId: string;
+    mcLanPort: number;
+    roomName: string;
+    preferLan?: boolean;
+  }) => Promise<CoopSessionStatus>;
+  joinCoopRoom: (params: {
+    inviteCode: string;
+    instanceId: string;
+  }) => Promise<JoinRoomResult>;
+  stopCoop: () => Promise<CoopSessionStatus>;
+
+  // Events
+  onDownloadProgress: (cb: (progress: DownloadTaskProgress) => void) => () => void;
+  onGameLog: (cb: (entry: GameLogEntry) => void) => () => void;
+  onGameExit: (cb: (payload: { instanceId: string; code: number | null }) => void) => () => void;
+  onCoopStatus: (cb: (status: CoopSessionStatus) => void) => () => void;
+}
