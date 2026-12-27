@@ -122,5 +122,73 @@ class LauncherStore {
             this.writeJson(this.historyPath, history);
         }
     }
+    getAnalyticsSummary() {
+        const instances = this.getInstances();
+        const history = this.getHistory();
+        let totalMods = 0;
+        const loaderCounts = new Map();
+        let mostPlayed = null;
+        for (const inst of instances) {
+            loaderCounts.set(inst.loader, (loaderCounts.get(inst.loader) || 0) + Math.max(1, inst.playCount || 0));
+            if (!mostPlayed || (inst.playCount || 0) > (mostPlayed.playCount || 0)) {
+                mostPlayed = inst;
+            }
+            const manifestPath = node_path_1.default.join(inst.dir, 'shirokiy-mods.json');
+            if (node_fs_1.default.existsSync(manifestPath)) {
+                try {
+                    const items = JSON.parse(node_fs_1.default.readFileSync(manifestPath, 'utf-8'));
+                    totalMods += items.filter((i) => !i.type || i.type === 'mod').length;
+                }
+                catch {
+                    // Ignore malformed manifest
+                }
+            }
+            else {
+                const modsDir = node_path_1.default.join(inst.dir, 'mods');
+                if (node_fs_1.default.existsSync(modsDir)) {
+                    try {
+                        totalMods += node_fs_1.default.readdirSync(modsDir).filter((f) => f.toLowerCase().endsWith('.jar')).length;
+                    }
+                    catch {
+                        // Ignore unreadable directory
+                    }
+                }
+            }
+        }
+        let totalPlaytimeSec = 0;
+        let completed = 0;
+        let crashCount = 0;
+        for (const entry of history) {
+            if (typeof entry.durationSec === 'number' && entry.durationSec > 0) {
+                totalPlaytimeSec += entry.durationSec;
+            }
+            if (typeof entry.exitCode === 'number') {
+                completed++;
+                if (entry.exitCode !== 0)
+                    crashCount++;
+            }
+        }
+        const totalLaunches = Math.max(history.length, instances.reduce((sum, i) => sum + (i.playCount || 0), 0));
+        const successRatePct = completed > 0 ? Math.round(((completed - crashCount) / completed) * 100) : 100;
+        let favoriteLoader = 'fabric';
+        let maxLoaderScore = -1;
+        for (const [loader, score] of loaderCounts.entries()) {
+            if (score > maxLoaderScore) {
+                maxLoaderScore = score;
+                favoriteLoader = loader;
+            }
+        }
+        return {
+            totalInstances: instances.length,
+            totalMods,
+            totalLaunches,
+            totalPlaytimeSec,
+            crashCount,
+            successRatePct,
+            mostPlayedInstanceName: mostPlayed && (mostPlayed.playCount || 0) > 0 ? mostPlayed.name : instances[0]?.name || null,
+            favoriteLoader,
+            recentLaunches: history.slice(0, 8),
+        };
+    }
 }
 exports.LauncherStore = LauncherStore;

@@ -6,6 +6,8 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.runTui = runTui;
 const node_fs_1 = __importDefault(require("node:fs"));
 const node_os_1 = __importDefault(require("node:os"));
+const hardwareOptimizer_1 = require("../main/hardwareOptimizer");
+const aiAdvisor_1 = require("../main/aiAdvisor");
 const floppy3d_1 = require("./floppy3d");
 const telemetry_1 = require("./features/telemetry");
 const jvmTuner_1 = require("./features/jvmTuner");
@@ -739,12 +741,13 @@ async function runTuiInner(s) {
                 query = q;
                 (0, ui_1.clearScreen)();
                 (0, ui_1.renderHeader)('Поиск в каталоге...', [query || 'Популярное']);
+                const isJavaTarget = Boolean(target && target.loader !== 'rust' && target.loader !== 'bedrock');
                 const res = await s.catalog.search({
                     query,
                     source,
                     type: category,
-                    mcVersion: strict && category !== 'modpack' ? target?.mcVersion : undefined,
-                    loader: strict && (category === 'mod' || category === 'modpack') && target?.loader !== 'vanilla' ? target?.loader : undefined,
+                    mcVersion: strict && isJavaTarget && category !== 'modpack' ? target?.mcVersion : undefined,
+                    loader: strict && isJavaTarget && (category === 'mod' || category === 'modpack') && target?.loader !== 'vanilla' ? target?.loader : undefined,
                     sort: 'downloads',
                     limit: 20,
                 });
@@ -1487,6 +1490,260 @@ async function runTuiInner(s) {
             }
         }
     };
+    // ================= Screen: AI Advisor, Auto-Shaders & Hardware Tuner =================
+    const openAiAndHardwareHub = async () => {
+        const pickJavaInst = async (title) => {
+            const list = s.mcCore.getInstances().filter((i) => i.loader !== 'rust' && i.loader !== 'bedrock');
+            if (list.length === 0) {
+                console.log(`\n  ${ui_1.c.yellow}Сначала создайте Java-сборку.${ui_1.c.reset}`);
+                await (0, ui_1.pauseScreen)();
+                return null;
+            }
+            if (list.length === 1)
+                return list[0];
+            return (0, ui_1.selectMenu)({
+                title,
+                items: list.map((i) => ({ label: i.name, badge: loaderBadge(i), value: i })),
+            });
+        };
+        while (true) {
+            (0, ui_1.clearScreen)();
+            (0, ui_1.renderHeader)('AI-советник и авто-настройка под ПК', ['Анализ видеокарты, VRAM, процессора, ОЗУ и LLM...']);
+            const hw = await (0, hardwareOptimizer_1.detectHardwareProfile)();
+            const prov = await (0, aiAdvisor_1.detectLlmProvider)(s.store);
+            const stats = s.store.getAnalyticsSummary();
+            const vramTxt = hw.gpu.vramMb > 0 ? `${(hw.gpu.vramMb / 1024).toFixed(1)} ГБ VRAM` : 'VRAM н/д';
+            const act = await (0, ui_1.selectMenu)({
+                title: 'AI-советник и тюнинг под ПК',
+                subtitle: [
+                    `${hw.gpu.name} (${vramTxt}) · ${hw.cpuModel} (${hw.cpuCores}/${hw.cpuThreads})`,
+                    `Экран: ${hw.displayWidth}×${hw.displayHeight}@${hw.displayRefreshHz}Гц · Уровень: ${hw.tierLabel} (${hw.score}/100) · AI: ${prov.label}`,
+                ],
+                items: [
+                    {
+                        label: '⚡ Авто-настройка сборки под мой ПК',
+                        description: `options.txt (${hw.recommendedGraphicsSummary.renderDistance} чанков, ${hw.recommendedGraphicsSummary.graphicsMode}, ${hw.recommendedGraphicsSummary.maxFps} FPS) + JVM + идеальный шейдер + Iris`,
+                        value: 'optimize',
+                    },
+                    {
+                        label: '✨ Подобрать и установить шейдеры под видеокарту',
+                        description: 'Проверенные Modrinth-шейдеры с оценкой FPS для вашего GPU',
+                        value: 'shaders',
+                    },
+                    {
+                        label: '🤖 Спросить AI-советника (моды, FPS, синергия)',
+                        description: 'Бесплатный LLM подбирает моды и проверяет их по живому Modrinth API',
+                        value: 'ask',
+                    },
+                    {
+                        label: '🧩 AI-генератор модпака по описанию',
+                        description: 'Опишите стиль сборки — AI создаст инстанс, поставит моды, шейдер и графику',
+                        value: 'pack',
+                    },
+                    {
+                        label: '📊 Статистика запусков и времени в игре',
+                        badge: `${(stats.totalPlaytimeSec / 3600).toFixed(1)} ч · ${stats.successRatePct}% ОК`,
+                        value: 'stats',
+                    },
+                    {
+                        label: '⚙ Настроить свой LLM API (опционально)',
+                        description: 'Пусто = встроенный бесплатный AI или локальный Ollama / LM Studio',
+                        value: 'llm_cfg',
+                    },
+                    { label: '↻ Пересканировать железо', value: 'rescan' },
+                    { label: '← Назад', value: 'back' },
+                ],
+            });
+            if (!act || act === 'back')
+                return;
+            try {
+                if (act === 'rescan') {
+                    await (0, hardwareOptimizer_1.detectHardwareProfile)(true);
+                }
+                else if (act === 'optimize') {
+                    const inst = await pickJavaInst('Какую сборку оптимизировать под ваш ПК?');
+                    if (!inst)
+                        continue;
+                    const withShader = await (0, ui_1.confirmMenu)('Также скачать идеальный шейдер и Iris/Oculus автоматически?');
+                    (0, ui_1.clearScreen)();
+                    (0, ui_1.renderHeader)(`Авто-оптимизация: ${inst.name}`, [`Под ${hw.gpu.name} (${hw.tierLabel})`]);
+                    const res = await (0, hardwareOptimizer_1.autoOptimizeInstanceForHardware)(s.mcCore, s.catalog, s.javaManager, inst.id, {
+                        applyGraphics: true,
+                        applyJvm: true,
+                        installShaderSlug: withShader ? 'auto' : null,
+                        autoInstallShaderEngine: withShader,
+                    });
+                    console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} ${res.summary}`);
+                    for (const w of res.warnings)
+                        console.log(`  ${ui_1.c.yellow}!${ui_1.c.reset} ${w}`);
+                    await (0, ui_1.pauseScreen)();
+                }
+                else if (act === 'shaders') {
+                    const inst = await pickJavaInst('Для какой сборки подобрать шейдер?');
+                    if (!inst)
+                        continue;
+                    (0, ui_1.clearScreen)();
+                    (0, ui_1.renderHeader)('Подбор шейдеров под вашу видеокарту...', [hw.gpu.name]);
+                    const payload = await (0, hardwareOptimizer_1.recommendShadersForHardware)(s.mcCore, hw, inst.id);
+                    const picked = await (0, ui_1.selectMenu)({
+                        title: `Идеальные шейдеры (${hw.tierLabel})`,
+                        subtitle: [
+                            payload.hasShaderEngine
+                                ? 'Iris / Oculus уже установлен в сборке'
+                                : 'Iris+Sodium (или Oculus+Embeddium) будут установлены автоматически',
+                        ],
+                        items: payload.shaders.map((sh) => ({
+                            label: `${sh.title}${sh.alreadyInstalled ? ' ✓' : ''}`,
+                            badge: `${sh.estimatedFps} · ${sh.tierFit === 'ideal' ? 'идеально' : sh.tierFit === 'light' ? 'запас FPS' : 'тяжёлый'}`,
+                            description: sh.reason,
+                            value: sh,
+                        })),
+                    });
+                    if (!picked)
+                        continue;
+                    (0, ui_1.clearScreen)();
+                    (0, ui_1.renderHeader)(`Установка шейдера: ${picked.title}`);
+                    const res = await (0, hardwareOptimizer_1.autoOptimizeInstanceForHardware)(s.mcCore, s.catalog, s.javaManager, inst.id, {
+                        applyGraphics: false,
+                        applyJvm: false,
+                        installShaderSlug: picked.slug,
+                        autoInstallShaderEngine: true,
+                    });
+                    console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} ${res.summary}`);
+                    for (const w of res.warnings)
+                        console.log(`  ${ui_1.c.yellow}!${ui_1.c.reset} ${w}`);
+                    await (0, ui_1.pauseScreen)();
+                }
+                else if (act === 'ask') {
+                    const inst = await pickJavaInst('Для какой сборки спросить совет?');
+                    const q = await (0, ui_1.promptText)('Вопрос для AI (например: лучшие моды к Create / хоррор / FPS)');
+                    if (!q)
+                        continue;
+                    (0, ui_1.clearScreen)();
+                    (0, ui_1.renderHeader)('AI-советник думает...', [q]);
+                    const res = await (0, aiAdvisor_1.askAdvisor)(s.store, s.mcCore, s.catalog, {
+                        prompt: q,
+                        instanceId: inst?.id,
+                        mode: /шейдер|shader/i.test(q) ? 'shaders' : 'mods',
+                    });
+                    const items = [];
+                    if (res.mods.length > 0) {
+                        items.push({ label: 'Рекомендованные моды (Modrinth)', value: { kind: 'back', idx: -1 }, separator: true });
+                        res.mods.forEach((m, i) => {
+                            items.push({
+                                label: `${m.item.title}${m.alreadyInstalled ? ' ✓' : ''}`,
+                                badge: `${fmtDownloads(m.item.downloads)} dl`,
+                                description: m.reason,
+                                value: { kind: 'mod', idx: i },
+                            });
+                        });
+                    }
+                    if (res.shaders.length > 0) {
+                        items.push({ label: 'Подходящие шейдеры под ваш ПК', value: { kind: 'back', idx: -1 }, separator: true });
+                        res.shaders.slice(0, 3).forEach((sh, i) => {
+                            items.push({
+                                label: `${sh.title}${sh.alreadyInstalled ? ' ✓' : ''}`,
+                                badge: sh.estimatedFps,
+                                description: sh.reason,
+                                value: { kind: 'shader', idx: i },
+                            });
+                        });
+                    }
+                    items.push({ label: 'Назад', value: { kind: 'back', idx: -1 } });
+                    const pick = await (0, ui_1.selectMenu)({
+                        title: `Ответ AI (${res.provider.provider})`,
+                        subtitle: [res.answer, ...res.graphicsTips.slice(0, 2)],
+                        items,
+                    });
+                    if (!pick || pick.kind === 'back' || !inst)
+                        continue;
+                    (0, ui_1.clearScreen)();
+                    if (pick.kind === 'mod') {
+                        const m = res.mods[pick.idx];
+                        (0, ui_1.renderHeader)(`Установка: ${m.item.title}`);
+                        const r = await s.catalog.installCatalogItem(inst.id, m.item);
+                        console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Установлен «${m.item.title}» (+${r.dependenciesInstalled} завис.).`);
+                    }
+                    else {
+                        const sh = res.shaders[pick.idx];
+                        (0, ui_1.renderHeader)(`Установка шейдера: ${sh.title}`);
+                        const r = await (0, hardwareOptimizer_1.autoOptimizeInstanceForHardware)(s.mcCore, s.catalog, s.javaManager, inst.id, {
+                            applyGraphics: false,
+                            applyJvm: false,
+                            installShaderSlug: sh.slug,
+                            autoInstallShaderEngine: true,
+                        });
+                        console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} ${r.summary}`);
+                    }
+                    await (0, ui_1.pauseScreen)();
+                }
+                else if (act === 'pack') {
+                    const name = await (0, ui_1.promptText)('Название новой сборки');
+                    if (!name)
+                        continue;
+                    const desc = await (0, ui_1.promptText)('Опишите идею сборки (напр. хоррор, индустриал, ванилла+)');
+                    if (!desc)
+                        continue;
+                    const ver = (await (0, ui_1.promptText)('Версия Minecraft', '1.21.1')) || '1.21.1';
+                    const loader = await (0, ui_1.selectMenu)({
+                        title: 'Загрузчик',
+                        items: [
+                            { label: 'Fabric', value: 'fabric' },
+                            { label: 'NeoForge', value: 'neoforge' },
+                            { label: 'Forge', value: 'forge' },
+                            { label: 'Quilt', value: 'quilt' },
+                        ],
+                    });
+                    if (!loader)
+                        continue;
+                    (0, ui_1.clearScreen)();
+                    (0, ui_1.renderHeader)(`AI собирает «${name}»...`, [`${ver} · ${loader.toUpperCase()} · ${desc}`]);
+                    const built = await (0, aiAdvisor_1.buildAiModpack)(s.store, s.mcCore, s.catalog, s.javaManager, {
+                        name,
+                        prompt: desc,
+                        mcVersion: ver,
+                        loader,
+                        autoTuneHardware: true,
+                        includeShader: true,
+                    });
+                    console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Сборка «${built.instance.name}» создана!`);
+                    console.log(`  Модов установлено: ${built.installedMods.length}${built.installedShader ? ` · Шейдер: ${built.installedShader}` : ''}`);
+                    for (const w of built.warnings.slice(0, 5))
+                        console.log(`  ${ui_1.c.yellow}!${ui_1.c.reset} ${w}`);
+                    await (0, ui_1.pauseScreen)();
+                }
+                else if (act === 'stats') {
+                    const st = s.store.getAnalyticsSummary();
+                    (0, ui_1.clearScreen)();
+                    (0, ui_1.renderHeader)('Статистика Shirokiy Launcher');
+                    console.log(`\n  Сборок: ${ui_1.c.white}${st.totalInstances}${ui_1.c.reset} · Модов: ${ui_1.c.white}${st.totalMods}${ui_1.c.reset}`);
+                    console.log(`  Запусков: ${ui_1.c.white}${st.totalLaunches}${ui_1.c.reset} · В игре: ${ui_1.c.green}${(st.totalPlaytimeSec / 3600).toFixed(2)} ч${ui_1.c.reset}`);
+                    console.log(`  Стабильность: ${ui_1.c.green}${st.successRatePct}%${ui_1.c.reset} без крашей (крашей: ${st.crashCount})`);
+                    console.log(`  Любимый загрузчик: ${ui_1.c.blue}${st.favoriteLoader.toUpperCase()}${ui_1.c.reset} · Чаще всего: ${ui_1.c.white}${st.mostPlayedInstanceName || '—'}${ui_1.c.reset}`);
+                    await (0, ui_1.pauseScreen)();
+                }
+                else if (act === 'llm_cfg') {
+                    const cur = s.store.getSettings();
+                    const url = await (0, ui_1.promptText)('OpenAI-compatible Base URL (пусто = бесплатный встроенный)', cur.llmBaseUrl || '');
+                    if (url === null)
+                        continue;
+                    const key = url ? await (0, ui_1.promptText)('API-ключ (Enter чтобы оставить/пропустить)', cur.llmApiKey || '', true) : '';
+                    const model = url ? await (0, ui_1.promptText)('Модель (напр. gpt-4o-mini / llama3.1)', cur.llmModel || '') : '';
+                    s.store.updateSettings({
+                        llmBaseUrl: url || undefined,
+                        llmApiKey: key || undefined,
+                        llmModel: model || undefined,
+                    });
+                    console.log(`\n  ${ui_1.c.green}✓${ui_1.c.reset} Настройки LLM сохранены.`);
+                    await (0, ui_1.pauseScreen)();
+                }
+            }
+            catch (err) {
+                console.log(`\n  ${ui_1.c.red}✗${ui_1.c.reset} ${err.message}`);
+                await (0, ui_1.pauseScreen)();
+            }
+        }
+    };
     // ================= Main Hub Loop =================
     while (true) {
         const acc = s.authManager.getActiveAccount();
@@ -1502,7 +1759,7 @@ async function runTuiInner(s) {
                 value: 'quick_play',
             });
         }
-        menuItems.push({ label: '💾 3D-дискеты (Ретро-ПК)', value: 'floppy3d', description: 'Полноэкранная 3D-комната: вращение мышкой/клавишами, моды на этикетке и Play' }, { label: '🛠 Инструменты и утилиты', value: 'killer_hub', description: 'Телеметрия, авто-тюнер JVM, DNA Diff, радар серверов, NBT, апдейтер, пресеты' }, { label: '★ Главная и рекомендации («Для вас»)', value: 'home', description: 'Персональные подборки модов и сборок по вашим интересам' }, { label: `▤ Мои сборки (${instances.length})`, value: 'instances', description: 'Создание, импорт Prism/MRPACK/CF, Auto-Heal, Auto-Bisect, Time Machine, Rust' }, { label: '🧭 Каталог (Modrinth & CurseForge)', value: 'catalog', description: 'Поиск модов/сборок/шейдеров с автоустановкой зависимостей' }, { label: '🌐 Игра с друзьями (Co-op / P2P)', value: 'coop', badge: coopSt.mode !== 'idle' ? `${ui_1.c.green}${coopSt.inviteCode}${ui_1.c.reset}` : undefined }, { label: '☁ Облачная синхронизация миров (GitHub / P2P)', value: 'cloud_sync', description: 'Бесплатное сохранение и перенос миров (0 ₽, без своего сервера)' }, { label: '👤 Аккаунты и скины', value: 'accounts', description: 'Оффлайн-скины, Ely.by, Microsoft' }, { label: '⚙ Настройки и Java', value: 'settings', description: 'Portable Java 8/17/21/25, RAM, пути и API' }, { label: '⌨ Режим команд (REPL)', value: 'repl', description: 'Слэш-команды (/ls, /play, /health, /migrate...)' }, { label: '✕ Выход', value: 'exit' });
+        menuItems.push({ label: '🤖 AI-советник, авто-шейдеры и тюнинг под ПК', value: 'ai_hw', description: 'Анализ видеокарты/VRAM, подбор шейдеров, options.txt, LLM-рекомендации и AI-сборки' }, { label: '💾 3D-дискеты (Ретро-ПК)', value: 'floppy3d', description: 'Полноэкранная 3D-комната: вращение мышкой/клавишами, моды на этикетке и Play' }, { label: '🛠 Инструменты и утилиты', value: 'killer_hub', description: 'Телеметрия, авто-тюнер JVM, DNA Diff, радар серверов, NBT, апдейтер, пресеты' }, { label: '★ Главная и рекомендации («Для вас»)', value: 'home', description: 'Персональные подборки модов и сборок по вашим интересам' }, { label: `▤ Мои сборки (${instances.length})`, value: 'instances', description: 'Создание, импорт Prism/MRPACK/CF, Auto-Heal, Auto-Bisect, Time Machine, Rust' }, { label: '🧭 Каталог (Modrinth & CurseForge)', value: 'catalog', description: 'Поиск модов/сборок/шейдеров с автоустановкой зависимостей' }, { label: '🌐 Игра с друзьями (Co-op / P2P)', value: 'coop', badge: coopSt.mode !== 'idle' ? `${ui_1.c.green}${coopSt.inviteCode}${ui_1.c.reset}` : undefined }, { label: '☁ Облачная синхронизация миров (GitHub / P2P)', value: 'cloud_sync', description: 'Бесплатное сохранение и перенос миров (0 ₽, без своего сервера)' }, { label: '👤 Аккаунты и скины', value: 'accounts', description: 'Оффлайн-скины, Ely.by, Microsoft' }, { label: '⚙ Настройки и Java', value: 'settings', description: 'Portable Java 8/17/21/25, RAM, пути и API' }, { label: '⌨ Режим команд (REPL)', value: 'repl', description: 'Слэш-команды (/ls, /play, /health, /migrate...)' }, { label: '✕ Выход', value: 'exit' });
         const pick = await (0, ui_1.selectMenu)({
             title: 'SHIROKIY LAUNCHER TUI',
             subtitle: [
@@ -1517,6 +1774,9 @@ async function runTuiInner(s) {
         }
         if (pick === 'quick_play' && last) {
             await launchWithFeedback(last.id);
+        }
+        else if (pick === 'ai_hw') {
+            await openAiAndHardwareHub();
         }
         else if (pick === 'floppy3d') {
             await (0, floppy3d_1.runFloppy3DDeck)({

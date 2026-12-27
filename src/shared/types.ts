@@ -128,6 +128,146 @@ export interface LauncherSettings {
   showSnapshots: boolean;
   githubSyncToken?: string;
   githubSyncRepo?: string;
+  llmBaseUrl?: string;
+  llmApiKey?: string;
+  llmModel?: string;
+}
+
+export type HardwareTier = 'ultra' | 'high' | 'medium' | 'low' | 'potato';
+
+export interface GpuInfo {
+  name: string;
+  vramMb: number;
+  vendor: 'nvidia' | 'amd' | 'intel' | 'apple' | 'other';
+  driverVersion?: string;
+  source: 'nvidia-smi' | 'registry' | 'wmi' | 'lspci' | 'system_profiler' | 'fallback';
+}
+
+export interface HardwareProfile {
+  detectedAt: string;
+  platform: string;
+  cpuModel: string;
+  cpuCores: number;
+  cpuThreads: number;
+  ramTotalMb: number;
+  ramFreeMb: number;
+  gpu: GpuInfo;
+  allGpus: GpuInfo[];
+  displayWidth: number;
+  displayHeight: number;
+  displayRefreshHz: number;
+  tier: HardwareTier;
+  tierLabel: string;
+  score: number;
+  summary: string;
+  recommendedRamMb: number;
+  recommendedJvmProfile: 'zgc' | 'aikar' | 'lowram';
+  recommendedGraphics: Record<string, string>;
+  recommendedGraphicsSummary: {
+    renderDistance: number;
+    simulationDistance: number;
+    graphicsMode: 'Быстрая' | 'Красивая' | 'Потрясающая';
+    clouds: string;
+    entityShadows: boolean;
+    particles: string;
+    maxFps: number;
+    vsync: boolean;
+  };
+  recommendedShaderSlugs: string[];
+}
+
+export interface ShaderRecommendation {
+  slug: string;
+  projectId: string;
+  title: string;
+  description: string;
+  iconUrl?: string;
+  downloads: number;
+  tierFit: 'ideal' | 'light' | 'push';
+  estimatedFps: string;
+  reason: string;
+  alreadyInstalled: boolean;
+}
+
+export interface HardwareOptimizeOptions {
+  applyGraphics: boolean;
+  applyJvm: boolean;
+  installShaderSlug?: string | null;
+  autoInstallShaderEngine?: boolean;
+}
+
+export interface HardwareOptimizeResult {
+  instanceId: string;
+  instanceName: string;
+  tier: HardwareTier;
+  appliedGraphicsKeys: number;
+  appliedJvmProfile?: string;
+  appliedRamMb?: number;
+  installedShaderFile?: string;
+  installedShaderTitle?: string;
+  installedEngineMods: string[];
+  warnings: string[];
+  summary: string;
+}
+
+export interface LlmProviderStatus {
+  provider: 'custom' | 'ollama' | 'lmstudio' | 'pollinations' | 'offline';
+  label: string;
+  model: string;
+  free: boolean;
+  online: boolean;
+}
+
+export interface AiModSuggestion {
+  item: CatalogItem;
+  reason: string;
+  alreadyInstalled: boolean;
+}
+
+export interface AiAdvisorRequest {
+  prompt: string;
+  instanceId?: string;
+  mode?: 'mods' | 'shaders' | 'pack' | 'troubleshoot';
+}
+
+export interface AiAdvisorResponse {
+  provider: LlmProviderStatus;
+  answer: string;
+  mods: AiModSuggestion[];
+  shaders: ShaderRecommendation[];
+  graphicsTips: string[];
+  hardwareSummary: string;
+}
+
+export interface AiModpackBuildRequest {
+  name: string;
+  prompt: string;
+  mcVersion: string;
+  loader: LoaderType;
+  autoTuneHardware: boolean;
+  includeShader: boolean;
+}
+
+export interface AiModpackBuildResult {
+  instance: InstanceConfig;
+  provider: LlmProviderStatus;
+  summary: string;
+  installedMods: string[];
+  installedShader?: string;
+  warnings: string[];
+  hardwareOptimized: boolean;
+}
+
+export interface LauncherAnalyticsSummary {
+  totalInstances: number;
+  totalMods: number;
+  totalLaunches: number;
+  totalPlaytimeSec: number;
+  crashCount: number;
+  successRatePct: number;
+  mostPlayedInstanceName: string | null;
+  favoriteLoader: LoaderType;
+  recentLaunches: LaunchHistoryEntry[];
 }
 
 export interface CloudWorldRecord {
@@ -526,4 +666,18 @@ export interface ShirokiyAPI {
   toolsAuditDisk: () => Promise<{ cacheBytes: number; logsBytes: number; crashReportsBytes: number; orphanedCount: number; duplicateGroups: number; totalReclaimableBytes: number }>;
   toolsCleanDisk: () => Promise<{ freedBytes: number }>;
   toolsGetTelemetry: () => Promise<{ instanceId: string; name: string; pid: number; ramMb: number; warns: number; errs: number; uptimeSec: number }[]>;
+
+  // Hardware Profiler, Auto-Optimizer & AI Advisor
+  hardwareGetProfile: (forceRefresh?: boolean) => Promise<HardwareProfile>;
+  hardwareRecommendShaders: (instanceId?: string) => Promise<{
+    hardware: HardwareProfile;
+    shaders: ShaderRecommendation[];
+    hasShaderEngine: boolean;
+    loaderSupportsShaders: boolean;
+  }>;
+  hardwareAutoOptimize: (instanceId: string, options: HardwareOptimizeOptions) => Promise<HardwareOptimizeResult>;
+  aiGetProviderStatus: () => Promise<LlmProviderStatus>;
+  aiAsk: (req: AiAdvisorRequest) => Promise<AiAdvisorResponse>;
+  aiBuildModpack: (req: AiModpackBuildRequest) => Promise<AiModpackBuildResult>;
+  getAnalytics: () => Promise<LauncherAnalyticsSummary>;
 }

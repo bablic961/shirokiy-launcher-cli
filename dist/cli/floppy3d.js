@@ -376,6 +376,7 @@ function buildRetroPcAndDeskMesh(screenTex, mounted, bootFrame) {
     }
     return quads;
 }
+let cachedBackdrop = null;
 class Framebuffer {
     w;
     h;
@@ -389,6 +390,11 @@ class Framebuffer {
         this.paintRoomBackdrop();
     }
     paintRoomBackdrop() {
+        if (cachedBackdrop && cachedBackdrop.w === this.w && cachedBackdrop.h === this.h) {
+            this.rgb.set(cachedBackdrop.rgb);
+            this.zbuf.fill(Infinity);
+            return;
+        }
         const deskStartY = Math.floor(this.h * 0.64);
         for (let y = 0; y < this.h; y++) {
             for (let x = 0; x < this.w; x++) {
@@ -415,6 +421,7 @@ class Framebuffer {
                 this.zbuf[y * this.w + x] = Infinity;
             }
         }
+        cachedBackdrop = { w: this.w, h: this.h, rgb: this.rgb.slice() };
     }
     drawTri(ax, ay, az, au, av, bx, by, bz, bu, bv, cx, cy, cz, cu, cv, col, intensity, spec, texture) {
         const minX = Math.max(0, Math.floor(Math.min(ax, bx, cx)));
@@ -806,22 +813,38 @@ async function runFloppy3DDeck(s) {
                 }
                 catch { /* ignore */ }
             };
+            let downMouseX = 0;
+            let downMouseY = 0;
+            let shelfHits = [];
+            let lastShelfRow = 24;
+            let lastPlayRow = 8;
+            let lastPanelStartCol = 80;
             const draw = () => {
                 const curInst = instances[selectedIdx];
                 const cols = Math.max(60, process.stdout.columns || 120);
+                shelfHits = [];
+                let cursorCol = 8; // "Полка: " = 7 chars, 1-indexed col 8
                 const shelf = instances
                     .map((it, i) => {
-                    const label = `[${i + 1}] ${it.name.slice(0, 14)}`;
+                    const label = ` [${i + 1}] ${it.name.slice(0, 14)} `;
+                    shelfHits.push({ startCol: cursorCol, endCol: cursorCol + label.length - 1, idx: i });
+                    cursorCol += label.length + 1;
                     return i === selectedIdx
-                        ? `\x1b[48;2;27;217;106m\x1b[38;2;10;18;12m\x1b[1m ${label} ${ui_1.c.reset}`
-                        : `${ui_1.c.dim} ${label} ${ui_1.c.reset}`;
+                        ? `\x1b[48;2;27;217;106m\x1b[38;2;10;18;12m\x1b[1m${label}${ui_1.c.reset}`
+                        : `${ui_1.c.dim}${label}${ui_1.c.reset}`;
                 })
                     .join(' ');
                 const frame = renderFloppyFrame(curInst, getMods(curInst.id), { yaw, pitch, insertProgress, mounted, bootFrame, autoSpin, selectedIndex: selectedIdx }, instances);
+                const frameLineCount = frame.split('\n').length;
+                lastShelfRow = 1 + frameLineCount + 2;
+                const sideW = Math.max(26, Math.min(38, Math.floor(cols * 0.30)));
+                lastPanelStartCol = Math.max(1, cols - sideW - 1);
+                lastPlayRow = 8; // header(1) + panel lines 0..6 (PLAY button at index 6)
                 const bar = '─'.repeat(Math.max(10, cols - 28));
-                const header = `${ui_1.c.green}╭─ SHIROKIY 3D FLOPPY ROOM ${bar}╮${ui_1.c.reset}`;
-                const controls = `${ui_1.c.dim}Мышь: ЛКМ+тянуть = 3D  Колесо = полка  |  [←/→] Полка  [A/D/W/S | Ф/В/Ц/Ы] Вращать  [R/К] Авто  [M/Ь] Моды  [Enter/E] Вставить/Play  [Q/Й] Выход${ui_1.c.reset}`;
-                process.stdout.write(`\x1b[H${header}\n${frame}\n\n${ui_1.c.bold}Полка:${ui_1.c.reset} ${shelf}\n${controls}\x1b[J`);
+                const header = (0, ui_1.truncateVisible)(`${ui_1.c.green}╭─ SHIROKIY 3D FLOPPY ROOM ${bar}╮${ui_1.c.reset}`, cols - 1);
+                const shelfLine = (0, ui_1.truncateVisible)(`${ui_1.c.bold}Полка:${ui_1.c.reset} ${shelf}`, cols - 1);
+                const controls = (0, ui_1.truncateVisible)(`${ui_1.c.dim}Мышь: ЛКМ+тянуть = 3D  Колесо = полка  Клик = полка/PLAY  |  [←/→] Полка  [A/D/W/S] Вращать  [R] Авто  [M] Моды  [Enter] Play  [Q] Выход${ui_1.c.reset}`, cols - 1);
+                process.stdout.write(`\x1b[H${header}\n${frame}\n\n${shelfLine}\n${controls}\x1b[J`);
             };
             const timer = setInterval(() => {
                 if (bootFrame > 0) {
@@ -973,9 +996,22 @@ async function runFloppy3DDeck(s) {
                             dragging = true;
                             lastMouseX = m.x;
                             lastMouseY = m.y;
+                            downMouseX = m.x;
+                            downMouseY = m.y;
                         }
                         else if (m.btn === 0 && !m.down) {
+                            const wasClick = Math.abs(m.x - downMouseX) < 2 && Math.abs(m.y - downMouseY) < 2;
                             dragging = false;
+                            if (wasClick) {
+                                if (m.y === lastShelfRow) {
+                                    const hit = shelfHits.find((h) => m.x >= h.startCol && m.x <= h.endCol);
+                                    if (hit)
+                                        handleAction(`slot_${hit.idx + 1}`);
+                                }
+                                else if (mounted && m.x >= lastPanelStartCol && m.y >= lastPlayRow - 1 && m.y <= lastPlayRow + 1) {
+                                    handleAction('play');
+                                }
+                            }
                         }
                         else if ((m.btn === 32 || m.btn === 34) && dragging) {
                             autoSpin = false;

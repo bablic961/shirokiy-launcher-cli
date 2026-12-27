@@ -55,21 +55,50 @@ function stripAnsi(s: string): string {
   return s.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
 }
 
+export function truncateVisible(s: string, maxCols: number): string {
+  if (maxCols <= 0) return '';
+  if (stripAnsi(s).length <= maxCols) return s;
+  const limit = Math.max(1, maxCols - 1);
+  let out = '';
+  let vis = 0;
+  let i = 0;
+  let hadAnsi = false;
+  while (i < s.length && vis < limit) {
+    if (s[i] === '\x1b' && s[i + 1] === '[') {
+      const end = s.slice(i).search(/[a-zA-Z]/);
+      if (end !== -1) {
+        out += s.slice(i, i + end + 1);
+        i += end + 1;
+        hadAnsi = true;
+        continue;
+      }
+    }
+    out += s[i];
+    vis++;
+    i++;
+  }
+  return hadAnsi ? `${out}${c.reset}…` : `${out}…`;
+}
+
 export function renderHeader(title: string, subtitle?: string[], statusRight?: string): void {
   const width = Math.max(58, (process.stdout.columns || 120) - 2);
   const inner = width - 2;
   const bar = '─'.repeat(inner);
   console.log(`${c.green}╭${bar}╮${c.reset}`);
-  const titleVis = stripAnsi(title).length;
-  const rightVis = statusRight ? stripAnsi(statusRight).length : 0;
-  const gap = statusRight ? Math.max(2, inner - 4 - titleVis - rightVis) : Math.max(0, inner - 2 - titleVis);
-  const rightStr = statusRight ? `${' '.repeat(gap)}${c.dim}${statusRight}${c.reset}  ` : `${' '.repeat(gap)}`;
-  console.log(`${c.green}│${c.reset}  ${c.bold}${c.white}${title}${c.reset}${rightStr}${c.green}│${c.reset}`);
+  const rightSafe = statusRight ? truncateVisible(statusRight, Math.max(10, Math.floor(inner * 0.35))) : '';
+  const rightVis = rightSafe ? stripAnsi(rightSafe).length : 0;
+  const titleMax = rightSafe ? Math.max(10, inner - 6 - rightVis) : Math.max(10, inner - 4);
+  const titleSafe = truncateVisible(title, titleMax);
+  const titleVis = stripAnsi(titleSafe).length;
+  const gap = rightSafe ? Math.max(2, inner - 4 - titleVis - rightVis) : Math.max(0, inner - 2 - titleVis);
+  const rightStr = rightSafe ? `${' '.repeat(gap)}${c.dim}${rightSafe}${c.reset}  ` : `${' '.repeat(gap)}`;
+  console.log(`${c.green}│${c.reset}  ${c.bold}${c.white}${titleSafe}${c.reset}${rightStr}${c.green}│${c.reset}`);
   if (subtitle && subtitle.length > 0) {
     for (const line of subtitle) {
-      const lVis = stripAnsi(line).length;
+      const safeLine = truncateVisible(line, Math.max(10, inner - 4));
+      const lVis = stripAnsi(safeLine).length;
       const pad = Math.max(0, inner - 2 - lVis);
-      console.log(`${c.green}│${c.reset}  ${c.dim}${line}${c.reset}${' '.repeat(pad)}${c.green}│${c.reset}`);
+      console.log(`${c.green}│${c.reset}  ${c.dim}${safeLine}${c.reset}${' '.repeat(pad)}${c.green}│${c.reset}`);
     }
   }
   console.log(`${c.green}╰${bar}╯${c.reset}`);
@@ -111,9 +140,10 @@ export function renderDownloadProgress(p: DownloadTaskProgress): void {
   const bar = `${c.green}${'█'.repeat(filled)}${c.gray}${'░'.repeat(Math.max(0, barWidth - filled))}${c.reset}`;
   const speed = p.speedBytesPerSec > 0 ? ` · ${(p.speedBytesPerSec / 1048576).toFixed(1)} МБ/с` : '';
   const bytes = p.totalBytes > 1 ? ` ${formatBytes(p.downloadedBytes)}/${formatBytes(p.totalBytes)}` : '';
-  const line = `[${bar}] ${String(pct).padStart(3)}% ${p.phase}${bytes}${speed}`;
-  process.stdout.write(`\r${line}`);
-  lastProgressLen = line.length;
+  const maxCols = Math.max(40, (process.stdout.columns || 80) - 2);
+  const line = truncateVisible(`[${bar}] ${String(pct).padStart(3)}% ${p.phase}${bytes}${speed}`, maxCols);
+  process.stdout.write(`\r${line}\x1b[K`);
+  lastProgressLen = stripAnsi(line).length;
 }
 
 export function selectMenu<T>(config: {
@@ -187,17 +217,21 @@ export function selectMenu<T>(config: {
         const selected = i === activeIdx;
         const hotkeyNum = selectableIndices.indexOf(i) + 1;
         const numHint = hotkeyNum >= 1 && hotkeyNum <= 9 ? `${hotkeyNum}` : ' ';
-        const badgeStr = item.badge ? `  ${c.dim}[${c.reset}${item.badge}${c.dim}]${c.reset}` : '';
+        const badgeMax = Math.max(8, Math.floor(cols * 0.34));
+        const badgeSafe = item.badge ? truncateVisible(item.badge, badgeMax) : '';
+        const badgeStr = badgeSafe ? `  ${c.dim}[${c.reset}${badgeSafe}${c.dim}]${c.reset}` : '';
+        const labelMax = Math.max(12, cols - 10 - stripAnsi(badgeStr).length);
+        const labelSafe = truncateVisible(item.label, labelMax);
 
         if (selected) {
-          const coreText = ` ${numHint}  ${item.label}`;
+          const coreText = ` ${numHint}  ${labelSafe}`;
           const padLen = Math.max(1, cols - 6 - stripAnsi(coreText).length - stripAnsi(badgeStr).length);
           console.log(`  ${c.green}▸${c.reset} ${c.panelBg}${c.bold}${c.white}${coreText}${c.reset}${c.panelBg}${badgeStr}${' '.repeat(padLen)}${c.reset}`);
           if (item.description) {
-            console.log(`       ${c.green}${item.description}${c.reset}`);
+            console.log(`       ${c.green}${truncateVisible(item.description, Math.max(12, cols - 9))}${c.reset}`);
           }
         } else {
-          console.log(`    ${c.gray}${numHint}${c.reset}  ${c.white}${item.label}${c.reset}${badgeStr}`);
+          console.log(`    ${c.gray}${numHint}${c.reset}  ${c.white}${labelSafe}${c.reset}${badgeStr}`);
         }
       }
 
@@ -208,14 +242,14 @@ export function selectMenu<T>(config: {
       if (config.footerLines && config.footerLines.length > 0) {
         console.log('');
         for (const fl of config.footerLines) {
-          console.log(`  ${fl}`);
+          console.log(`  ${truncateVisible(fl, Math.max(20, cols - 4))}`);
         }
       }
 
       const defaultHint = allowBack
         ? '↑/↓ (W/Ц S/Ы) — выбор · 1–9 — быстро · Enter — открыть · Esc/Q/Й — назад'
         : '↑/↓ (W/Ц S/Ы) — выбор · 1–9 — быстро · Enter — открыть';
-      const hintLine = `  ${c.gray}${config.hint || defaultHint}${c.reset}`;
+      const hintLine = `  ${c.gray}${truncateVisible(config.hint || defaultHint, Math.max(20, cols - 4))}${c.reset}`;
       process.stdout.write(`\x1b[${rows};1H\x1b[2K${hintLine}`);
     };
 
@@ -321,32 +355,33 @@ export function promptText(label: string, defaultValue = '', mask = false): Prom
       process.stdout.write('\n');
     };
 
-    const onKey = (str: string, key: readline.Key) => {
-      if (key.ctrl && key.name === 'c') {
+    const onKey = (str: string, key?: readline.Key) => {
+      if (key?.ctrl && key?.name === 'c') {
         cleanup();
+        leaveAltScreen();
         process.exit(0);
       }
-      if (key.name === 'escape') {
+      if (key?.name === 'escape') {
         cleanup();
         resolve(null);
         return;
       }
-      if (key.name === 'return' || key.name === 'enter') {
+      if (key?.name === 'return' || key?.name === 'enter') {
         cleanup();
         resolve(buffer.trim());
         return;
       }
-      if (key.name === 'backspace') {
+      if (key?.name === 'backspace') {
         buffer = buffer.slice(0, -1);
         render();
         return;
       }
-      if (key.ctrl && key.name === 'u') {
+      if (key?.ctrl && key?.name === 'u') {
         buffer = '';
         render();
         return;
       }
-      if (str && !key.ctrl && !key.meta && str.charCodeAt(0) >= 32) {
+      if (str && !key?.ctrl && !key?.meta && str.charCodeAt(0) >= 32) {
         buffer += str;
         render();
       }
@@ -379,13 +414,14 @@ export function pauseScreen(message = 'Нажмите Enter или Esc, чтоб
     process.stdin.setRawMode(true);
     process.stdin.resume();
 
-    const onKey = (_str: string, key: readline.Key) => {
-      if (key.ctrl && key.name === 'c') {
+    const onKey = (_str: string, key?: readline.Key) => {
+      if (key?.ctrl && key?.name === 'c') {
         try {
           process.stdin.setRawMode(wasRaw);
         } catch {
           // ignore
         }
+        leaveAltScreen();
         process.exit(0);
       }
       process.stdin.removeListener('keypress', onKey);

@@ -90,10 +90,11 @@ class CatalogService {
     }
     async searchModrinth(params) {
         const facets = [[`project_type:${params.type}`]];
-        if (params.mcVersion) {
+        const isNonJava = params.loader === 'rust' || params.loader === 'bedrock';
+        if (params.mcVersion && !isNonJava && /^\d+\.\d+/.test(params.mcVersion)) {
             facets.push([`versions:${params.mcVersion}`]);
         }
-        if (params.loader && params.loader !== 'vanilla' && (params.type === 'mod' || params.type === 'modpack')) {
+        if (params.loader && params.loader !== 'vanilla' && !isNonJava && (params.type === 'mod' || params.type === 'modpack')) {
             if (params.loader === 'forge')
                 facets.push([`categories:forge`]);
             else if (params.loader === 'neoforge')

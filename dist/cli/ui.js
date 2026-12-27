@@ -9,6 +9,7 @@ exports.enterAltScreen = enterAltScreen;
 exports.leaveAltScreen = leaveAltScreen;
 exports.hideCursor = hideCursor;
 exports.showCursor = showCursor;
+exports.truncateVisible = truncateVisible;
 exports.renderHeader = renderHeader;
 exports.formatBytes = formatBytes;
 exports.renderDownloadProgress = renderDownloadProgress;
@@ -58,21 +59,51 @@ function showCursor() {
 function stripAnsi(s) {
     return s.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
 }
+function truncateVisible(s, maxCols) {
+    if (maxCols <= 0)
+        return '';
+    if (stripAnsi(s).length <= maxCols)
+        return s;
+    const limit = Math.max(1, maxCols - 1);
+    let out = '';
+    let vis = 0;
+    let i = 0;
+    let hadAnsi = false;
+    while (i < s.length && vis < limit) {
+        if (s[i] === '\x1b' && s[i + 1] === '[') {
+            const end = s.slice(i).search(/[a-zA-Z]/);
+            if (end !== -1) {
+                out += s.slice(i, i + end + 1);
+                i += end + 1;
+                hadAnsi = true;
+                continue;
+            }
+        }
+        out += s[i];
+        vis++;
+        i++;
+    }
+    return hadAnsi ? `${out}${exports.c.reset}…` : `${out}…`;
+}
 function renderHeader(title, subtitle, statusRight) {
     const width = Math.max(58, (process.stdout.columns || 120) - 2);
     const inner = width - 2;
     const bar = '─'.repeat(inner);
     console.log(`${exports.c.green}╭${bar}╮${exports.c.reset}`);
-    const titleVis = stripAnsi(title).length;
-    const rightVis = statusRight ? stripAnsi(statusRight).length : 0;
-    const gap = statusRight ? Math.max(2, inner - 4 - titleVis - rightVis) : Math.max(0, inner - 2 - titleVis);
-    const rightStr = statusRight ? `${' '.repeat(gap)}${exports.c.dim}${statusRight}${exports.c.reset}  ` : `${' '.repeat(gap)}`;
-    console.log(`${exports.c.green}│${exports.c.reset}  ${exports.c.bold}${exports.c.white}${title}${exports.c.reset}${rightStr}${exports.c.green}│${exports.c.reset}`);
+    const rightSafe = statusRight ? truncateVisible(statusRight, Math.max(10, Math.floor(inner * 0.35))) : '';
+    const rightVis = rightSafe ? stripAnsi(rightSafe).length : 0;
+    const titleMax = rightSafe ? Math.max(10, inner - 6 - rightVis) : Math.max(10, inner - 4);
+    const titleSafe = truncateVisible(title, titleMax);
+    const titleVis = stripAnsi(titleSafe).length;
+    const gap = rightSafe ? Math.max(2, inner - 4 - titleVis - rightVis) : Math.max(0, inner - 2 - titleVis);
+    const rightStr = rightSafe ? `${' '.repeat(gap)}${exports.c.dim}${rightSafe}${exports.c.reset}  ` : `${' '.repeat(gap)}`;
+    console.log(`${exports.c.green}│${exports.c.reset}  ${exports.c.bold}${exports.c.white}${titleSafe}${exports.c.reset}${rightStr}${exports.c.green}│${exports.c.reset}`);
     if (subtitle && subtitle.length > 0) {
         for (const line of subtitle) {
-            const lVis = stripAnsi(line).length;
+            const safeLine = truncateVisible(line, Math.max(10, inner - 4));
+            const lVis = stripAnsi(safeLine).length;
             const pad = Math.max(0, inner - 2 - lVis);
-            console.log(`${exports.c.green}│${exports.c.reset}  ${exports.c.dim}${line}${exports.c.reset}${' '.repeat(pad)}${exports.c.green}│${exports.c.reset}`);
+            console.log(`${exports.c.green}│${exports.c.reset}  ${exports.c.dim}${safeLine}${exports.c.reset}${' '.repeat(pad)}${exports.c.green}│${exports.c.reset}`);
         }
     }
     console.log(`${exports.c.green}╰${bar}╯${exports.c.reset}`);
@@ -111,9 +142,10 @@ function renderDownloadProgress(p) {
     const bar = `${exports.c.green}${'█'.repeat(filled)}${exports.c.gray}${'░'.repeat(Math.max(0, barWidth - filled))}${exports.c.reset}`;
     const speed = p.speedBytesPerSec > 0 ? ` · ${(p.speedBytesPerSec / 1048576).toFixed(1)} МБ/с` : '';
     const bytes = p.totalBytes > 1 ? ` ${formatBytes(p.downloadedBytes)}/${formatBytes(p.totalBytes)}` : '';
-    const line = `[${bar}] ${String(pct).padStart(3)}% ${p.phase}${bytes}${speed}`;
-    process.stdout.write(`\r${line}`);
-    lastProgressLen = line.length;
+    const maxCols = Math.max(40, (process.stdout.columns || 80) - 2);
+    const line = truncateVisible(`[${bar}] ${String(pct).padStart(3)}% ${p.phase}${bytes}${speed}`, maxCols);
+    process.stdout.write(`\r${line}\x1b[K`);
+    lastProgressLen = stripAnsi(line).length;
 }
 function selectMenu(config) {
     const { items, allowBack = true } = config;
@@ -168,17 +200,21 @@ function selectMenu(config) {
                 const selected = i === activeIdx;
                 const hotkeyNum = selectableIndices.indexOf(i) + 1;
                 const numHint = hotkeyNum >= 1 && hotkeyNum <= 9 ? `${hotkeyNum}` : ' ';
-                const badgeStr = item.badge ? `  ${exports.c.dim}[${exports.c.reset}${item.badge}${exports.c.dim}]${exports.c.reset}` : '';
+                const badgeMax = Math.max(8, Math.floor(cols * 0.34));
+                const badgeSafe = item.badge ? truncateVisible(item.badge, badgeMax) : '';
+                const badgeStr = badgeSafe ? `  ${exports.c.dim}[${exports.c.reset}${badgeSafe}${exports.c.dim}]${exports.c.reset}` : '';
+                const labelMax = Math.max(12, cols - 10 - stripAnsi(badgeStr).length);
+                const labelSafe = truncateVisible(item.label, labelMax);
                 if (selected) {
-                    const coreText = ` ${numHint}  ${item.label}`;
+                    const coreText = ` ${numHint}  ${labelSafe}`;
                     const padLen = Math.max(1, cols - 6 - stripAnsi(coreText).length - stripAnsi(badgeStr).length);
                     console.log(`  ${exports.c.green}▸${exports.c.reset} ${exports.c.panelBg}${exports.c.bold}${exports.c.white}${coreText}${exports.c.reset}${exports.c.panelBg}${badgeStr}${' '.repeat(padLen)}${exports.c.reset}`);
                     if (item.description) {
-                        console.log(`       ${exports.c.green}${item.description}${exports.c.reset}`);
+                        console.log(`       ${exports.c.green}${truncateVisible(item.description, Math.max(12, cols - 9))}${exports.c.reset}`);
                     }
                 }
                 else {
-                    console.log(`    ${exports.c.gray}${numHint}${exports.c.reset}  ${exports.c.white}${item.label}${exports.c.reset}${badgeStr}`);
+                    console.log(`    ${exports.c.gray}${numHint}${exports.c.reset}  ${exports.c.white}${labelSafe}${exports.c.reset}${badgeStr}`);
                 }
             }
             if (end < items.length) {
@@ -187,13 +223,13 @@ function selectMenu(config) {
             if (config.footerLines && config.footerLines.length > 0) {
                 console.log('');
                 for (const fl of config.footerLines) {
-                    console.log(`  ${fl}`);
+                    console.log(`  ${truncateVisible(fl, Math.max(20, cols - 4))}`);
                 }
             }
             const defaultHint = allowBack
                 ? '↑/↓ (W/Ц S/Ы) — выбор · 1–9 — быстро · Enter — открыть · Esc/Q/Й — назад'
                 : '↑/↓ (W/Ц S/Ы) — выбор · 1–9 — быстро · Enter — открыть';
-            const hintLine = `  ${exports.c.gray}${config.hint || defaultHint}${exports.c.reset}`;
+            const hintLine = `  ${exports.c.gray}${truncateVisible(config.hint || defaultHint, Math.max(20, cols - 4))}${exports.c.reset}`;
             process.stdout.write(`\x1b[${rows};1H\x1b[2K${hintLine}`);
         };
         const cleanup = () => {
@@ -296,31 +332,32 @@ function promptText(label, defaultValue = '', mask = false) {
             process.stdout.write('\n');
         };
         const onKey = (str, key) => {
-            if (key.ctrl && key.name === 'c') {
+            if (key?.ctrl && key?.name === 'c') {
                 cleanup();
+                leaveAltScreen();
                 process.exit(0);
             }
-            if (key.name === 'escape') {
+            if (key?.name === 'escape') {
                 cleanup();
                 resolve(null);
                 return;
             }
-            if (key.name === 'return' || key.name === 'enter') {
+            if (key?.name === 'return' || key?.name === 'enter') {
                 cleanup();
                 resolve(buffer.trim());
                 return;
             }
-            if (key.name === 'backspace') {
+            if (key?.name === 'backspace') {
                 buffer = buffer.slice(0, -1);
                 render();
                 return;
             }
-            if (key.ctrl && key.name === 'u') {
+            if (key?.ctrl && key?.name === 'u') {
                 buffer = '';
                 render();
                 return;
             }
-            if (str && !key.ctrl && !key.meta && str.charCodeAt(0) >= 32) {
+            if (str && !key?.ctrl && !key?.meta && str.charCodeAt(0) >= 32) {
                 buffer += str;
                 render();
             }
@@ -351,13 +388,14 @@ function pauseScreen(message = 'Нажмите Enter или Esc, чтобы пр
         process.stdin.setRawMode(true);
         process.stdin.resume();
         const onKey = (_str, key) => {
-            if (key.ctrl && key.name === 'c') {
+            if (key?.ctrl && key?.name === 'c') {
                 try {
                     process.stdin.setRawMode(wasRaw);
                 }
                 catch {
                     // ignore
                 }
+                leaveAltScreen();
                 process.exit(0);
             }
             process.stdin.removeListener('keypress', onKey);

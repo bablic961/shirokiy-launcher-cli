@@ -117,6 +117,20 @@ function compareMcVersion(a, b) {
     }
     return 0;
 }
+function extractXuidFromJwt(token) {
+    try {
+        const parts = token.split('.');
+        if (parts.length < 2)
+            return '';
+        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+        const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf-8'));
+        return String(payload.xuid || payload.xid || '');
+    }
+    catch {
+        return '';
+    }
+}
 class MinecraftCore {
     store;
     downloader;
@@ -741,7 +755,7 @@ class MinecraftCore {
                         const sessionPayload = {
                             name: activeAcc.username,
                             uuid: activeAcc.uuid,
-                            xuid: '',
+                            xuid: extractXuidFromJwt(activeAcc.accessToken),
                             user_type: 'msa',
                             access_token: activeAcc.accessToken,
                         };
@@ -1016,6 +1030,7 @@ class MinecraftCore {
                 stdio: ['ignore', 'pipe', 'pipe'],
             });
             this.runningProcesses.set(instanceId, child);
+            this.runningStartedAt.set(instanceId, startTime);
             child.stdout?.on('data', (chunk) => pushLog(chunk.toString('utf-8')));
             child.stderr?.on('data', (chunk) => pushLog(chunk.toString('utf-8')));
             child.on('error', (err) => {
@@ -1024,6 +1039,7 @@ class MinecraftCore {
             child.on('exit', (code) => {
                 const dur = Math.round((Date.now() - startTime) / 1000);
                 this.runningProcesses.delete(instanceId);
+                this.runningStartedAt.delete(instanceId);
                 this.store.updateLastHistoryExit(instanceId, launchedAt, code ?? -1, dur);
                 pushLog(`[ShirokiyLauncher] Игра завершилась с кодом ${code ?? 'unknown'} (${dur} сек.)`);
                 this.onExit(instanceId, code);

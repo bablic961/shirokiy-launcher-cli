@@ -3,7 +3,7 @@ import { MinecraftCore } from '../main/minecraftCore';
 import { CatalogService } from '../main/catalogService';
 import { RecommendationEngine } from '../main/recommendationEngine';
 import { CrashDoctor } from '../main/crashDoctor';
-import { c, clearScreen, pauseScreen, promptText, renderHeader, selectMenu } from './ui';
+import { c, clearScreen, pauseScreen, promptText, renderHeader, selectMenu, truncateVisible } from './ui';
 
 type RGB = [number, number, number];
 type Vec3 = [number, number, number];
@@ -418,6 +418,8 @@ function buildRetroPcAndDeskMesh(screenTex: Texture2D, mounted: boolean, bootFra
   return quads;
 }
 
+let cachedBackdrop: { w: number; h: number; rgb: Uint8Array } | null = null;
+
 class Framebuffer {
   public w: number;
   public h: number;
@@ -433,6 +435,11 @@ class Framebuffer {
   }
 
   public paintRoomBackdrop(): void {
+    if (cachedBackdrop && cachedBackdrop.w === this.w && cachedBackdrop.h === this.h) {
+      this.rgb.set(cachedBackdrop.rgb);
+      this.zbuf.fill(Infinity);
+      return;
+    }
     const deskStartY = Math.floor(this.h * 0.64);
     for (let y = 0; y < this.h; y++) {
       for (let x = 0; x < this.w; x++) {
@@ -458,6 +465,7 @@ class Framebuffer {
         this.zbuf[y * this.w + x] = Infinity;
       }
     }
+    cachedBackdrop = { w: this.w, h: this.h, rgb: this.rgb.slice() };
   }
 
   private drawTri(
@@ -886,15 +894,26 @@ export async function runFloppy3DDeck(s: FloppyDeckServices): Promise<void> {
         try { process.stdin.setRawMode(wasRaw); } catch { /* ignore */ }
       };
 
+      let downMouseX = 0;
+      let downMouseY = 0;
+      let shelfHits: { startCol: number; endCol: number; idx: number }[] = [];
+      let lastShelfRow = 24;
+      let lastPlayRow = 8;
+      let lastPanelStartCol = 80;
+
       const draw = () => {
         const curInst = instances[selectedIdx];
         const cols = Math.max(60, process.stdout.columns || 120);
+        shelfHits = [];
+        let cursorCol = 8; // "Полка: " = 7 chars, 1-indexed col 8
         const shelf = instances
           .map((it, i) => {
-            const label = `[${i + 1}] ${it.name.slice(0, 14)}`;
+            const label = ` [${i + 1}] ${it.name.slice(0, 14)} `;
+            shelfHits.push({ startCol: cursorCol, endCol: cursorCol + label.length - 1, idx: i });
+            cursorCol += label.length + 1;
             return i === selectedIdx
-              ? `\x1b[48;2;27;217;106m\x1b[38;2;10;18;12m\x1b[1m ${label} ${c.reset}`
-              : `${c.dim} ${label} ${c.reset}`;
+              ? `\x1b[48;2;27;217;106m\x1b[38;2;10;18;12m\x1b[1m${label}${c.reset}`
+              : `${c.dim}${label}${c.reset}`;
           })
           .join(' ');
 
@@ -904,10 +923,20 @@ export async function runFloppy3DDeck(s: FloppyDeckServices): Promise<void> {
           { yaw, pitch, insertProgress, mounted, bootFrame, autoSpin, selectedIndex: selectedIdx },
           instances
         );
+        const frameLineCount = frame.split('\n').length;
+        lastShelfRow = 1 + frameLineCount + 2;
+        const sideW = Math.max(26, Math.min(38, Math.floor(cols * 0.30)));
+        lastPanelStartCol = Math.max(1, cols - sideW - 1);
+        lastPlayRow = 8; // header(1) + panel lines 0..6 (PLAY button at index 6)
+
         const bar = '─'.repeat(Math.max(10, cols - 28));
-        const header = `${c.green}╭─ SHIROKIY 3D FLOPPY ROOM ${bar}╮${c.reset}`;
-        const controls = `${c.dim}Мышь: ЛКМ+тянуть = 3D  Колесо = полка  |  [←/→] Полка  [A/D/W/S | Ф/В/Ц/Ы] Вращать  [R/К] Авто  [M/Ь] Моды  [Enter/E] Вставить/Play  [Q/Й] Выход${c.reset}`;
-        process.stdout.write(`\x1b[H${header}\n${frame}\n\n${c.bold}Полка:${c.reset} ${shelf}\n${controls}\x1b[J`);
+        const header = truncateVisible(`${c.green}╭─ SHIROKIY 3D FLOPPY ROOM ${bar}╮${c.reset}`, cols - 1);
+        const shelfLine = truncateVisible(`${c.bold}Полка:${c.reset} ${shelf}`, cols - 1);
+        const controls = truncateVisible(
+          `${c.dim}Мышь: ЛКМ+тянуть = 3D  Колесо = полка  Клик = полка/PLAY  |  [←/→] Полка  [A/D/W/S] Вращать  [R] Авто  [M] Моды  [Enter] Play  [Q] Выход${c.reset}`,
+          cols - 1
+        );
+        process.stdout.write(`\x1b[H${header}\n${frame}\n\n${shelfLine}\n${controls}\x1b[J`);
       };
 
       const timer = setInterval(() => {
@@ -993,8 +1022,19 @@ export async function runFloppy3DDeck(s: FloppyDeckServices): Promise<void> {
               dragging = true;
               lastMouseX = m.x;
               lastMouseY = m.y;
+              downMouseX = m.x;
+              downMouseY = m.y;
             } else if (m.btn === 0 && !m.down) {
+              const wasClick = Math.abs(m.x - downMouseX) < 2 && Math.abs(m.y - downMouseY) < 2;
               dragging = false;
+              if (wasClick) {
+                if (m.y === lastShelfRow) {
+                  const hit = shelfHits.find((h) => m.x >= h.startCol && m.x <= h.endCol);
+                  if (hit) handleAction(`slot_${hit.idx + 1}`);
+                } else if (mounted && m.x >= lastPanelStartCol && m.y >= lastPlayRow - 1 && m.y <= lastPlayRow + 1) {
+                  handleAction('play');
+                }
+              }
             } else if ((m.btn === 32 || m.btn === 34) && dragging) {
               autoSpin = false;
               yaw += (m.x - lastMouseX) * 0.08;

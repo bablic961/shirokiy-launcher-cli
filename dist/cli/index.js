@@ -19,6 +19,8 @@ const coopManager_1 = require("../main/coopManager");
 const rustMigrator_1 = require("../main/rustMigrator");
 const recommendationEngine_1 = require("../main/recommendationEngine");
 const cloudSync_1 = require("../main/cloudSync");
+const hardwareOptimizer_1 = require("../main/hardwareOptimizer");
+const aiAdvisor_1 = require("../main/aiAdvisor");
 const floppy3d_1 = require("./floppy3d");
 const telemetry_1 = require("./features/telemetry");
 const jvmTuner_1 = require("./features/jvmTuner");
@@ -50,6 +52,7 @@ const SLASH_COMMANDS = [
     '/rust', '/migrate', '/coop', '/sync',
     '/monitor', '/tune', '/diff', '/ping', '/radar', '/updates',
     '/worlds', '/presets', '/sharepack', '/fromrecipe', '/cleanup',
+    '/hw', '/optimize', '/shaders', '/ai', '/aipack', '/stats',
     '/exit', '/quit',
 ];
 const earlyArg = (process.argv[2] || '').toLowerCase();
@@ -175,6 +178,12 @@ function printHelp() {
         ['/fromrecipe <SHIROKIY-PACK-...>', 'Импорт сборки из кода рецепта'],
         ['/cleanup [--apply]', 'Disk Doctor: аудит и очистка кэша/логов/дублей'],
         ['/sync <list|push|pull|share|recv>', 'Бесплатная облачная синхронизация миров (GitHub / P2P)'],
+        ['/hw [--refresh]', 'Анализ видеокарты, VRAM, CPU, ОЗУ, монитора и уровня ПК'],
+        ['/optimize [inst] [--shader] [--no-jvm]', 'Авто-настройка options.txt, JVM и шейдера под ПК'],
+        ['/shaders [inst] [install <slug|auto>]', 'Идеальные шейдеры под вашу видеокарту (+ Iris/Oculus)'],
+        ['/ai <вопрос...>', 'Бесплатный AI-советник модов и шейдеров (Modrinth)'],
+        ['/aipack <имя> <версия> <loader> <описание>', 'AI-генератор готового модпака с авто-тюнингом'],
+        ['/stats', 'Статистика запусков, времени в игре и крашей'],
         ['/exit', 'Выход'],
     ];
     console.log(`${c.bold}Команды Shirokiy Launcher CLI (${c.green}shirokiy-mc${c.reset}${c.bold}):${c.reset}`);
@@ -651,6 +660,125 @@ async function handleCommand(raw) {
             else {
                 console.log(`${c.dim}Для очистки кэша и логов: /cleanup --apply${c.reset}`);
             }
+            return true;
+        }
+        if (cmd === 'hw') {
+            const refresh = args.includes('--refresh');
+            const hw = await (0, hardwareOptimizer_1.detectHardwareProfile)(refresh);
+            const prov = await (0, aiAdvisor_1.detectLlmProvider)(store);
+            console.log(`${c.bold}Профиль ПК (Shirokiy Hardware Profiler):${c.reset}`);
+            console.log(`  GPU:      ${c.green}${hw.gpu.name}${c.reset} ${hw.gpu.vramMb > 0 ? `(${(hw.gpu.vramMb / 1024).toFixed(1)} ГБ VRAM · источник: ${hw.gpu.source})` : ''}`);
+            console.log(`  CPU:      ${hw.cpuModel} (${hw.cpuCores} ядер / ${hw.cpuThreads} потоков)`);
+            console.log(`  RAM:      ${(hw.ramTotalMb / 1024).toFixed(1)} ГБ (свободно ${(hw.ramFreeMb / 1024).toFixed(1)} ГБ)`);
+            console.log(`  Монитор:  ${hw.displayWidth}×${hw.displayHeight} @ ${hw.displayRefreshHz} Гц`);
+            console.log(`  Уровень:  ${c.cyan}${hw.tierLabel}${c.reset} · индекс ${c.bold}${hw.score}/100${c.reset}`);
+            console.log(`  Графика:  ${hw.recommendedGraphicsSummary.renderDistance} чанков · симуляция ${hw.recommendedGraphicsSummary.simulationDistance} · ${hw.recommendedGraphicsSummary.graphicsMode} · ${hw.recommendedGraphicsSummary.maxFps} FPS`);
+            console.log(`  JVM/RAM:  ${(hw.recommendedRamMb / 1024).toFixed(1)} ГБ · профиль ${hw.recommendedJvmProfile.toUpperCase()}`);
+            console.log(`  Шейдеры:  ${hw.recommendedShaderSlugs.join(', ')}`);
+            console.log(`  AI LLM:   ${prov.label}`);
+            return true;
+        }
+        if (cmd === 'optimize') {
+            const withShader = args.includes('--shader');
+            const noJvm = args.includes('--no-jvm');
+            const instRef = args.find((a) => !a.startsWith('--')) || '';
+            const inst = resolveInstance(instRef);
+            const res = await (0, hardwareOptimizer_1.autoOptimizeInstanceForHardware)(mcCore, catalog, javaManager, inst.id, {
+                applyGraphics: true,
+                applyJvm: !noJvm,
+                installShaderSlug: withShader ? 'auto' : null,
+                autoInstallShaderEngine: withShader,
+            });
+            console.log(`${c.green}✓${c.reset} ${res.summary}`);
+            for (const w of res.warnings)
+                console.log(`${c.yellow}!${c.reset} ${w}`);
+            return true;
+        }
+        if (cmd === 'shaders') {
+            const hw = await (0, hardwareOptimizer_1.detectHardwareProfile)();
+            const installIdx = args.indexOf('install');
+            if (installIdx !== -1) {
+                const slug = args[installIdx + 1] || 'auto';
+                const instRef = args[0] && args[0] !== 'install' ? args[0] : '';
+                const inst = resolveInstance(instRef);
+                const res = await (0, hardwareOptimizer_1.autoOptimizeInstanceForHardware)(mcCore, catalog, javaManager, inst.id, {
+                    applyGraphics: false,
+                    applyJvm: false,
+                    installShaderSlug: slug,
+                    autoInstallShaderEngine: true,
+                });
+                console.log(`${c.green}✓${c.reset} ${res.summary}`);
+                for (const w of res.warnings)
+                    console.log(`${c.yellow}!${c.reset} ${w}`);
+                return true;
+            }
+            const instRef = args[0] || '';
+            const inst = mcCore.getInstances().length > 0 ? resolveInstance(instRef) : undefined;
+            const payload = await (0, hardwareOptimizer_1.recommendShadersForHardware)(mcCore, hw, inst?.id);
+            console.log(`${c.bold}Идеальные шейдеры под ${hw.gpu.name} (${hw.tierLabel}):${c.reset}`);
+            for (const sh of payload.shaders) {
+                console.log(`  ${c.green}◆${c.reset} ${c.white}${sh.title}${c.reset} ${c.gray}(${sh.slug})${c.reset} · ${c.cyan}${sh.estimatedFps}${c.reset}${sh.alreadyInstalled ? ` ${c.green}[установлен]${c.reset}` : ''}`);
+                console.log(`    ${c.dim}${sh.reason}${c.reset}`);
+            }
+            console.log(`${c.dim}Установка (+ авто Iris/Oculus): /shaders 1 install auto${c.reset}`);
+            return true;
+        }
+        if (cmd === 'ai') {
+            const q = args.join(' ').trim();
+            if (!q) {
+                console.log(`${c.dim}Использование: /ai <вопрос о модах, шейдерах или оптимизации>${c.reset}`);
+                return true;
+            }
+            const res = await (0, aiAdvisor_1.askAdvisor)(store, mcCore, catalog, {
+                prompt: q,
+                mode: /шейдер|shader/i.test(q) ? 'shaders' : 'mods',
+            });
+            console.log(`${c.cyan}[${res.provider.label}]${c.reset}`);
+            console.log(`${c.white}${res.answer}${c.reset}`);
+            if (res.graphicsTips.length > 0) {
+                console.log(`${c.bold}Советы по графике:${c.reset}`);
+                for (const t of res.graphicsTips)
+                    console.log(`  • ${t}`);
+            }
+            if (res.mods.length > 0) {
+                console.log(`${c.bold}Проверенные моды на Modrinth:${c.reset}`);
+                for (const m of res.mods) {
+                    console.log(`  ${c.green}+${c.reset} ${c.white}${m.item.title}${c.reset} ${c.gray}(${m.item.slug})${c.reset} — ${m.reason}`);
+                }
+            }
+            if (res.shaders.length > 0) {
+                console.log(`${c.bold}Рекомендованные шейдеры:${c.reset}`);
+                for (const sh of res.shaders.slice(0, 3)) {
+                    console.log(`  ${c.yellow}✦${c.reset} ${sh.title} (${sh.slug}) · ${sh.estimatedFps}`);
+                }
+            }
+            return true;
+        }
+        if (cmd === 'aipack') {
+            if (args.length < 4) {
+                console.log(`${c.dim}Использование: /aipack <имя> <версия> <fabric|neoforge|forge|quilt> <описание...>${c.reset}`);
+                return true;
+            }
+            const [name, mcVersion, loaderRaw, ...rest] = args;
+            const built = await (0, aiAdvisor_1.buildAiModpack)(store, mcCore, catalog, javaManager, {
+                name,
+                mcVersion,
+                loader: loaderRaw.toLowerCase(),
+                prompt: rest.join(' '),
+                autoTuneHardware: true,
+                includeShader: true,
+            });
+            console.log(`${c.green}✓${c.reset} Создана AI-сборка «${built.instance.name}»: ${built.installedMods.length} мод.${built.installedShader ? ` · шейдер ${built.installedShader}` : ''}.`);
+            for (const w of built.warnings)
+                console.log(`${c.yellow}!${c.reset} ${w}`);
+            return true;
+        }
+        if (cmd === 'stats') {
+            const st = store.getAnalyticsSummary();
+            console.log(`${c.bold}Статистика Shirokiy Launcher:${c.reset}`);
+            console.log(`  Сборок: ${st.totalInstances} · Модов: ${st.totalMods} · Запусков: ${st.totalLaunches}`);
+            console.log(`  Время в игре: ${(st.totalPlaytimeSec / 3600).toFixed(2)} ч · Стабильность: ${c.green}${st.successRatePct}%${c.reset} (крашей: ${st.crashCount})`);
+            console.log(`  Любимый загрузчик: ${st.favoriteLoader.toUpperCase()} · Топ-сборка: ${st.mostPlayedInstanceName || '—'}`);
             return true;
         }
         console.log(`${c.yellow}Неизвестная команда: ${trimmed}. Введите /help.${c.reset}`);
