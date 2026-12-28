@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { Readable } from 'node:stream';
+import { once } from 'node:events';
 import { DownloadTaskProgress } from '../shared/types';
 
 export interface DownloadFileItem {
@@ -10,6 +10,7 @@ export interface DownloadFileItem {
   sha1?: string;
   sha512?: string;
   size?: number;
+  fallbackUrls?: string[];
 }
 
 export type ProgressCallback = (progress: DownloadTaskProgress) => void;
@@ -46,6 +47,73 @@ export async function verifyFileHash(
     return actual === sha1.toLowerCase();
   }
   return fs.statSync(filePath).size > 0;
+}
+
+function safeRemoveSync(filePath: string): void {
+  try {
+    if (fs.existsSync(filePath)) fs.rmSync(filePath, { force: true });
+  } catch {
+    // Ignore transient Windows EBUSY/EPERM cleanup lock
+  }
+}
+
+async function safeReplaceFile(tmpPath: string, destPath: string): Promise<void> {
+  let lastErr: unknown = null;
+  for (let i = 0; i < 6; i++) {
+    try {
+      if (fs.existsSync(destPath)) {
+        fs.rmSync(destPath, { force: true });
+      }
+      fs.renameSync(tmpPath, destPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EXDEV' || code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+        try {
+          fs.copyFileSync(tmpPath, destPath);
+          safeRemoveSync(tmpPath);
+          return;
+        } catch (copyErr) {
+          lastErr = copyErr;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 150 * (i + 1)));
+    }
+  }
+  const code = (lastErr as NodeJS.ErrnoException)?.code;
+  if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+    throw new Error(
+      `Файл «${path.basename(destPath)}» занят другим процессом (возможно, запущен Minecraft). Закройте игру и попробуйте снова.`
+    );
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(`Не удалось сохранить ${path.basename(destPath)}`);
+}
+
+function isValidZipHeader(filePath: string): boolean {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(4);
+      const bytesRead = fs.readSync(fd, buf, 0, 4, 0);
+      if (bytesRead < 4) return false;
+      // PK\x03\x04 (local file header) or PK\x05\x06 (empty zip)
+      return buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function normalizeDownloadUrl(rawUrl: string): string {
+  try {
+    // Preserve already-encoded URLs, encode raw spaces/non-ASCII safely
+    return new URL(rawUrl).toString();
+  } catch {
+    return encodeURI(rawUrl);
+  }
 }
 
 export class DownloadManager {
@@ -89,6 +157,7 @@ export class DownloadManager {
       onChunk?: (bytes: number, totalBytes: number | null) => void;
       headers?: Record<string, string>;
       idleTimeoutMs?: number;
+      fallbackUrls?: string[];
     }
   ): Promise<void> {
     if (options?.sha1 || options?.sha256 || options?.sha512) {
@@ -98,103 +167,152 @@ export class DownloadManager {
     }
 
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    const tmp = `${dest}.part`;
     const idleTimeoutMs = options?.idleTimeoutMs ?? 45_000;
+    const urls = Array.from(
+      new Set([url, ...(options?.fallbackUrls || [])].filter(Boolean).map(normalizeDownloadUrl))
+    );
 
     let lastErr: Error | null = null;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const attemptCtrl = new AbortController();
-      let stallTimer: NodeJS.Timeout | null = null;
-      let timedOut = false;
+    for (let uIdx = 0; uIdx < urls.length; uIdx++) {
+      const targetUrl = urls[uIdx];
+      const maxAttempts = uIdx === 0 ? 5 : 2;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const tmp = `${dest}.${process.pid}.${Date.now()}.${attempt}.part`;
+        const attemptCtrl = new AbortController();
+        let stallTimer: NodeJS.Timeout | null = null;
+        let timedOut = false;
+        let out: fs.WriteStream | null = null;
 
-      const resetStallTimer = () => {
-        if (stallTimer) clearTimeout(stallTimer);
-        stallTimer = setTimeout(() => {
-          timedOut = true;
-          attemptCtrl.abort();
-        }, idleTimeoutMs);
-      };
+        const resetStallTimer = () => {
+          if (stallTimer) clearTimeout(stallTimer);
+          stallTimer = setTimeout(() => {
+            timedOut = true;
+            attemptCtrl.abort();
+          }, idleTimeoutMs);
+        };
 
-      const onParentAbort = () => attemptCtrl.abort();
-      options?.signal?.addEventListener('abort', onParentAbort, { once: true });
+        const onParentAbort = () => attemptCtrl.abort();
+        options?.signal?.addEventListener('abort', onParentAbort, { once: true });
 
-      try {
-        resetStallTimer();
-        const res = await fetch(url, {
-          signal: attemptCtrl.signal,
-          headers: {
-            'User-Agent': USER_AGENT,
-            ...(options?.headers || {}),
-          },
-          redirect: 'follow',
-        });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status} при скачивании ${url}`);
-        }
-        const totalHeader = res.headers.get('content-length');
-        const totalBytes = totalHeader ? Number(totalHeader) : null;
-        if (!res.body) {
-          throw new Error(`Пустой ответ от ${url}`);
-        }
-
-        const out = fs.createWriteStream(tmp);
-        const nodeStream = Readable.fromWeb(res.body as unknown as import('node:stream/web').ReadableStream);
-        await new Promise<void>((resolve, reject) => {
-          const onAbort = () => {
-            nodeStream.destroy(new Error(timedOut ? 'Таймаут загрузки (нет данных 45 с)' : 'Загрузка отменена'));
-          };
-          attemptCtrl.signal.addEventListener('abort', onAbort, { once: true });
-
-          nodeStream.on('data', (chunk: Buffer) => {
-            resetStallTimer();
-            options?.onChunk?.(chunk.length, totalBytes);
+        try {
+          resetStallTimer();
+          const res = await fetch(targetUrl, {
+            signal: attemptCtrl.signal,
+            headers: {
+              'User-Agent': USER_AGENT,
+              Accept: '*/*',
+              ...(options?.headers || {}),
+            },
+            redirect: 'follow',
           });
-          nodeStream.on('error', (err) => {
-            attemptCtrl.signal.removeEventListener('abort', onAbort);
-            out.destroy();
-            reject(err);
-          });
-          out.on('error', (err) => {
-            attemptCtrl.signal.removeEventListener('abort', onAbort);
-            reject(err);
-          });
-          out.on('finish', () => {
-            attemptCtrl.signal.removeEventListener('abort', onAbort);
-            resolve();
-          });
-          nodeStream.pipe(out);
-        });
-
-        if (stallTimer) clearTimeout(stallTimer);
-
-        if (options?.sha1 || options?.sha256 || options?.sha512) {
-          const ok = await verifyFileHash(tmp, options.sha1, options.sha512, options.sha256);
-          if (!ok) {
-            fs.rmSync(tmp, { force: true });
-            throw new Error(`Контрольная сумма не совпала: ${path.basename(dest)}`);
+          if (res.status === 429) {
+            const retryAfter = Number(res.headers.get('retry-after') || '0');
+            const waitMs = Math.min(10_000, Math.max(1500, retryAfter * 1000));
+            if (stallTimer) clearTimeout(stallTimer);
+            await new Promise((r) => setTimeout(r, waitMs));
+            throw new Error(`HTTP 429 (лимит запросов) при скачивании ${path.basename(dest)}`);
           }
+          if (!res.ok) {
+            const err = new Error(`HTTP ${res.status} при скачивании ${path.basename(dest)}`);
+            // On 403/404, try next mirror immediately instead of retrying the same dead URL 5 times
+            if ((res.status === 403 || res.status === 404) && uIdx < urls.length - 1) {
+              lastErr = err;
+              break;
+            }
+            throw err;
+          }
+          const totalHeader = res.headers.get('content-length');
+          const totalBytes = totalHeader ? Number(totalHeader) : null;
+          if (!res.body) {
+            throw new Error(`Пустой ответ сервера при скачивании ${path.basename(dest)}`);
+          }
+
+          out = fs.createWriteStream(tmp);
+          const outStream = out;
+          let outErr: Error | null = null;
+          outStream.on('error', (e) => {
+            outErr = e;
+          });
+
+          const reader = res.body.getReader();
+          try {
+            while (true) {
+              if (outErr) throw outErr;
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                resetStallTimer();
+                const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+                if (!outStream.write(buf)) {
+                  await once(outStream, 'drain');
+                }
+                options?.onChunk?.(buf.length, totalBytes);
+              }
+            }
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch {
+              // ignore
+            }
+          }
+
+          if (stallTimer) clearTimeout(stallTimer);
+          outStream.end();
+          await once(outStream, 'close');
+          out = null;
+          if (outErr) throw outErr;
+
+          if (options?.sha1 || options?.sha256 || options?.sha512) {
+            const ok = await verifyFileHash(tmp, options.sha1, options.sha512, options.sha256);
+            if (!ok) {
+              safeRemoveSync(tmp);
+              throw new Error(`Контрольная сумма не совпала: ${path.basename(dest)}`);
+            }
+          } else if (dest.toLowerCase().endsWith('.zip') && !isValidZipHeader(tmp)) {
+            safeRemoveSync(tmp);
+            throw new Error(`Сервер вернул повреждённый ZIP-архив для ${path.basename(dest)}`);
+          }
+
+          await safeReplaceFile(tmp, dest);
+          return;
+        } catch (err) {
+          if (stallTimer) clearTimeout(stallTimer);
+          if (out) {
+            try {
+              out.destroy();
+              await Promise.race([once(out, 'close'), new Promise((r) => setTimeout(r, 300))]);
+            } catch {
+              // ignore
+            }
+            out = null;
+          }
+          safeRemoveSync(tmp);
+          if (options?.signal?.aborted) {
+            throw new Error('Загрузка отменена');
+          }
+          const errCause = (err as Error & { cause?: { code?: string; hostname?: string } })?.cause;
+          const netCode = errCause?.code || (err as NodeJS.ErrnoException)?.code;
+          lastErr = timedOut
+            ? new Error(`Таймаут загрузки ${path.basename(dest)} (нет данных 45 с)`)
+            : netCode === 'EAI_AGAIN' || netCode === 'ENOTFOUND'
+            ? new Error(`Временный сбой DNS (${netCode}) при скачивании ${path.basename(dest)}`)
+            : netCode === 'ECONNRESET' || netCode === 'ETIMEDOUT' || netCode === 'UND_ERR_CONNECT_TIMEOUT'
+            ? new Error(`Обрыв соединения (${netCode}) при скачивании ${path.basename(dest)}`)
+            : err instanceof Error
+            ? err
+            : new Error(String(err));
+          if (attempt < maxAttempts - 1) {
+            const backoff = Math.min(5000, 900 * (attempt + 1));
+            await new Promise((r) => setTimeout(r, backoff));
+          }
+        } finally {
+          if (stallTimer) clearTimeout(stallTimer);
+          options?.signal?.removeEventListener('abort', onParentAbort);
         }
-        if (fs.existsSync(dest)) {
-          fs.rmSync(dest, { force: true });
-        }
-        fs.renameSync(tmp, dest);
-        return;
-      } catch (err) {
-        if (stallTimer) clearTimeout(stallTimer);
-        fs.rmSync(tmp, { force: true });
-        if (options?.signal?.aborted) {
-          throw new Error('Загрузка отменена');
-        }
-        lastErr = err instanceof Error ? err : new Error(String(err));
-        if (attempt < 4) {
-          await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
-        }
-      } finally {
-        if (stallTimer) clearTimeout(stallTimer);
-        options?.signal?.removeEventListener('abort', onParentAbort);
       }
     }
-    throw lastErr || new Error(`Не удалось скачать ${url}`);
+    throw lastErr || new Error(`Не удалось скачать ${path.basename(dest)}`);
   }
 
   public async downloadBatch(
@@ -266,6 +384,7 @@ export class DownloadManager {
           await this.downloadSingle(item.url, item.dest, {
             sha1: item.sha1,
             sha512: item.sha512,
+            fallbackUrls: item.fallbackUrls,
             signal: ctrl.signal,
             onChunk: (bytes, remoteTotal) => {
               downloadedBytes += bytes;

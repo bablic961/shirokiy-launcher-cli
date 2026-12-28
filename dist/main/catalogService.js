@@ -4,6 +4,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.CatalogService = void 0;
+exports.sanitizeFileName = sanitizeFileName;
 const node_fs_1 = __importDefault(require("node:fs"));
 const node_path_1 = __importDefault(require("node:path"));
 const adm_zip_1 = __importDefault(require("adm-zip"));
@@ -44,6 +45,79 @@ function minorVersionOf(mcVersion) {
     if (parts.length >= 3)
         return `${parts[0]}.${parts[1]}`;
     return null;
+}
+function sanitizeFileName(rawName, fallbackExt = '.zip') {
+    const base = node_path_1.default.basename(rawName || '').trim();
+    const ext = node_path_1.default.extname(base);
+    const stem = (ext ? base.slice(0, -ext.length) : base)
+        .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+        .replace(/\s+/g, ' ')
+        .replace(/[. ]+$/g, '')
+        .trim();
+    const cleanExt = ext.replace(/[<>:"/\\|?*\x00-\x1f\s]/g, '') || fallbackExt;
+    const safeStem = (stem || `pack_${Date.now()}`).slice(0, 160);
+    // Avoid reserved Windows device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+    const guarded = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(safeStem) ? `_${safeStem}` : safeStem;
+    return `${guarded}${cleanExt}`;
+}
+function formatNetError(err, url) {
+    const e = err;
+    const code = e?.cause?.code || e?.code;
+    const host = e?.cause?.hostname || (() => { try {
+        return new URL(url).hostname;
+    }
+    catch {
+        return url;
+    } })();
+    if (code === 'EAI_AGAIN' || code === 'ENOTFOUND') {
+        return new Error(`Временный сбой DNS (${code}) при обращении к ${host}. Проверьте сеть/VPN и повторите.`);
+    }
+    if (code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT' || e?.name === 'AbortError') {
+        return new Error(`Таймаут или обрыв соединения с ${host} (${code || 'timeout'}).`);
+    }
+    return e instanceof Error ? e : new Error(String(err));
+}
+async function fetchWithRetry(url, init = {}, retries = 5, timeoutMs = 20_000) {
+    let lastErr = null;
+    for (let attempt = 0; attempt < retries; attempt++) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        try {
+            const res = await fetch(url, { ...init, signal: ctrl.signal });
+            clearTimeout(timer);
+            if (res.status === 429 || (res.status >= 500 && res.status <= 504)) {
+                const retryAfter = Number(res.headers.get('retry-after') || '0');
+                const waitMs = Math.min(10_000, Math.max(900 * (attempt + 1), retryAfter * 1000));
+                if (attempt < retries - 1) {
+                    await new Promise((r) => setTimeout(r, waitMs));
+                    continue;
+                }
+            }
+            return res;
+        }
+        catch (err) {
+            clearTimeout(timer);
+            lastErr = formatNetError(err, url);
+            if (attempt < retries - 1) {
+                const backoff = Math.min(5000, 800 * (attempt + 1) * (attempt + 1) * 0.5 + 400);
+                await new Promise((r) => setTimeout(r, backoff));
+            }
+        }
+    }
+    throw lastErr || new Error(`Сетевая ошибка при запросе ${url}`);
+}
+function pickBestVersionFile(version, type) {
+    if (!version.files || version.files.length === 0)
+        return undefined;
+    if (type === 'resourcepack' || type === 'shader' || type === 'world') {
+        const primaryZip = version.files.find((f) => f.primary && f.filename.toLowerCase().endsWith('.zip'));
+        if (primaryZip)
+            return primaryZip;
+        const anyZip = version.files.find((f) => f.filename.toLowerCase().endsWith('.zip'));
+        if (anyZip)
+            return anyZip;
+    }
+    return version.files.find((f) => f.primary) || version.files[0];
 }
 function versionMatchesInstance(version, instance, type) {
     if (type === 'shader' || type === 'resourcepack')
@@ -119,7 +193,7 @@ class CatalogService {
         url.searchParams.set('index', index);
         url.searchParams.set('limit', String(params.limit || 20));
         url.searchParams.set('offset', String(params.offset || 0));
-        const res = await fetch(url.toString(), { headers: { 'User-Agent': downloader_1.USER_AGENT } });
+        const res = await fetchWithRetry(url.toString(), { headers: { 'User-Agent': downloader_1.USER_AGENT } });
         if (!res.ok) {
             throw new Error(`Modrinth API error: HTTP ${res.status}`);
         }
@@ -149,9 +223,11 @@ class CatalogService {
         url.searchParams.set('classId', String(CF_CLASS_IDS[params.type] || 6));
         if (params.query.trim())
             url.searchParams.set('searchFilter', params.query.trim());
-        if (params.mcVersion)
+        const isNonJava = params.loader === 'rust' || params.loader === 'bedrock';
+        if (params.mcVersion && !isNonJava && /^\d+\.\d+/.test(params.mcVersion)) {
             url.searchParams.set('gameVersion', params.mcVersion);
-        if (params.loader && params.loader !== 'vanilla' && (params.type === 'mod' || params.type === 'modpack')) {
+        }
+        if (params.loader && params.loader !== 'vanilla' && !isNonJava && (params.type === 'mod' || params.type === 'modpack')) {
             const lid = CF_LOADER_IDS[params.loader];
             if (lid)
                 url.searchParams.set('modLoaderType', String(lid));
@@ -160,8 +236,11 @@ class CatalogService {
         url.searchParams.set('sortOrder', 'desc');
         url.searchParams.set('pageSize', String(params.limit || 20));
         url.searchParams.set('index', String(params.offset || 0));
-        const res = await fetch(url.toString(), { headers });
+        const res = await fetchWithRetry(url.toString(), { headers });
         if (!res.ok) {
+            if (res.status === 403 && !this.store.getSettings().curseforgeApiKey.trim()) {
+                throw new Error('Публичный прокси CurseForge временно недоступен (HTTP 403) — используйте Modrinth или добавьте CurseForge API-ключ в Настройках');
+            }
             throw new Error(`CurseForge API error: HTTP ${res.status}`);
         }
         const data = (await res.json());
@@ -232,12 +311,17 @@ class CatalogService {
         return { items, total, sourceWarnings: warnings };
     }
     async fetchModrinthVersionById(versionId) {
-        const res = await fetch(`${MODRINTH_API}/version/${encodeURIComponent(versionId)}`, {
-            headers: { 'User-Agent': downloader_1.USER_AGENT },
-        });
-        if (!res.ok)
+        try {
+            const res = await fetchWithRetry(`${MODRINTH_API}/version/${encodeURIComponent(versionId)}`, {
+                headers: { 'User-Agent': downloader_1.USER_AGENT },
+            });
+            if (!res.ok)
+                return null;
+            return (await res.json());
+        }
+        catch {
             return null;
-        return (await res.json());
+        }
     }
     async fetchModrinthBestVersion(projectIdOrSlug, instance, type, preferredVersionId) {
         if (preferredVersionId) {
@@ -246,58 +330,80 @@ class CatalogService {
                 return pinned;
             }
         }
-        const queryVersions = async (gameVersions) => {
+        const isValidMcVer = /^\d+\.\d+/.test(instance.mcVersion);
+        const queryVersions = async (gameVersions, useLoaderFilter = true) => {
             const url = new URL(`${MODRINTH_API}/project/${encodeURIComponent(projectIdOrSlug)}/version`);
-            if (type !== 'shader' && type !== 'resourcepack' && gameVersions.length > 0) {
+            if (gameVersions.length > 0) {
                 url.searchParams.set('game_versions', JSON.stringify(gameVersions));
             }
-            if (type === 'mod' && instance.loader !== 'vanilla') {
+            if (useLoaderFilter && type === 'mod' && instance.loader !== 'vanilla' && instance.loader !== 'rust' && instance.loader !== 'bedrock') {
                 const loaders = instance.loader === 'quilt' ? ['quilt', 'fabric'] : [instance.loader];
                 url.searchParams.set('loaders', JSON.stringify(loaders));
             }
-            const res = await fetch(url.toString(), { headers: { 'User-Agent': downloader_1.USER_AGENT } });
+            const res = await fetchWithRetry(url.toString(), { headers: { 'User-Agent': downloader_1.USER_AGENT } });
             if (!res.ok) {
                 throw new Error(`Не удалось получить версии проекта ${projectIdOrSlug} (HTTP ${res.status})`);
             }
             return (await res.json());
         };
-        let versions = await queryVersions([instance.mcVersion]);
-        if (versions.length === 0 && type === 'mod') {
-            const minor = minorVersionOf(instance.mcVersion);
-            if (minor) {
-                versions = await queryVersions([minor]);
+        const filterPackVersions = (list) => {
+            if (type !== 'resourcepack' && type !== 'shader')
+                return list;
+            const withZip = list.filter((v) => v.files?.some((f) => f.filename.toLowerCase().endsWith('.zip')));
+            return withZip.length > 0 ? withZip : list;
+        };
+        let versions = [];
+        if (isValidMcVer) {
+            versions = filterPackVersions(await queryVersions([instance.mcVersion]));
+            if (versions.length === 0) {
+                const minor = minorVersionOf(instance.mcVersion);
+                if (minor) {
+                    versions = filterPackVersions(await queryVersions([minor]));
+                }
             }
         }
-        if (versions.length === 0 && (type === 'shader' || type === 'resourcepack')) {
-            versions = await queryVersions([]);
+        if (versions.length === 0 && (type === 'shader' || type === 'resourcepack' || type === 'world')) {
+            versions = filterPackVersions(await queryVersions([], false));
         }
         if (versions.length === 0) {
             throw new Error(`Для ${instance.mcVersion} (${instance.loader}) нет совместимой версии «${projectIdOrSlug}».`);
         }
-        // Prefer stable release over beta/alpha while preserving newest ordering from API
-        versions.sort((a, b) => versionTypeRank(a.version_type) - versionTypeRank(b.version_type));
+        // Prefer exact mcVersion match (when fallen back), then stable release over beta/alpha
+        const minor = minorVersionOf(instance.mcVersion);
+        versions.sort((a, b) => {
+            const aExact = a.game_versions?.includes(instance.mcVersion) ? 0 : minor && a.game_versions?.includes(minor) ? 1 : 2;
+            const bExact = b.game_versions?.includes(instance.mcVersion) ? 0 : minor && b.game_versions?.includes(minor) ? 1 : 2;
+            if (aExact !== bExact)
+                return aExact - bExact;
+            return versionTypeRank(a.version_type) - versionTypeRank(b.version_type);
+        });
         return versions[0];
     }
     async fetchModrinthProjectMeta(projectIdOrSlug) {
-        const res = await fetch(`${MODRINTH_API}/project/${encodeURIComponent(projectIdOrSlug)}`, {
-            headers: { 'User-Agent': downloader_1.USER_AGENT },
-        });
-        if (!res.ok)
+        try {
+            const res = await fetchWithRetry(`${MODRINTH_API}/project/${encodeURIComponent(projectIdOrSlug)}`, {
+                headers: { 'User-Agent': downloader_1.USER_AGENT },
+            });
+            if (!res.ok)
+                return null;
+            const p = (await res.json());
+            return {
+                project_id: p.id,
+                slug: p.slug,
+                title: p.title,
+                description: p.description,
+                author: '',
+                icon_url: p.icon_url,
+                categories: p.categories || [],
+                downloads: p.downloads || 0,
+                date_modified: p.updated || new Date().toISOString(),
+                project_type: p.project_type || 'mod',
+                versions: p.game_versions || [],
+            };
+        }
+        catch {
             return null;
-        const p = (await res.json());
-        return {
-            project_id: p.id,
-            slug: p.slug,
-            title: p.title,
-            description: p.description,
-            author: '',
-            icon_url: p.icon_url,
-            categories: p.categories || [],
-            downloads: p.downloads || 0,
-            date_modified: p.updated || new Date().toISOString(),
-            project_type: p.project_type || 'mod',
-            versions: p.game_versions || [],
-        };
+        }
     }
     async runModrinthInstallQueue(instance, initialQueue, metaOverride) {
         const installedList = this.mcCore.getInstalledContent(instance.id);
@@ -374,15 +480,16 @@ class CatalogService {
                 enqueueDeps(version);
                 continue;
             }
-            const file = version.files.find((f) => f.primary) || version.files[0];
+            const itemType = current.isDep ? 'mod' : current.type;
+            const file = pickBestVersionFile(version, itemType);
             if (!file)
                 continue;
             const meta = await this.fetchModrinthProjectMeta(version.project_id);
-            const itemType = current.isDep ? 'mod' : current.type;
             const folder = node_path_1.default.join(instance.dir, FOLDER_BY_TYPE[itemType]);
             node_fs_1.default.mkdirSync(folder, { recursive: true });
-            const destPath = node_path_1.default.join(folder, file.filename);
-            const displayName = !current.isDep && metaOverride?.title ? metaOverride.title : meta?.title || file.filename;
+            const safeName = sanitizeFileName(file.filename, itemType === 'mod' ? '.jar' : '.zip');
+            const destPath = node_path_1.default.join(folder, safeName);
+            const displayName = !current.isDep && metaOverride?.title ? metaOverride.title : meta?.title || safeName;
             const taskId = `install-${version.project_id}-${Date.now()}`;
             await this.downloader.downloadBatch(taskId, displayName, current.isDep ? 'Автоустановка зависимости...' : 'Скачивание файла...', [
                 {
@@ -393,9 +500,9 @@ class CatalogService {
                     size: file.size,
                 },
             ], 2);
-            let storedFileName = file.filename;
-            if (itemType === 'world' && file.filename.toLowerCase().endsWith('.zip')) {
-                const worldDirName = node_path_1.default.basename(file.filename, '.zip');
+            let storedFileName = safeName;
+            if (itemType === 'world' && safeName.toLowerCase().endsWith('.zip')) {
+                const worldDirName = node_path_1.default.basename(safeName, '.zip');
                 const worldDest = node_path_1.default.join(folder, worldDirName);
                 node_fs_1.default.mkdirSync(worldDest, { recursive: true });
                 new adm_zip_1.default(destPath).extractAllTo(worldDest, true);
@@ -529,37 +636,64 @@ class CatalogService {
         return this.runModrinthInstallQueue(instance, seedQueue);
     }
     cfDownloadUrlFallback(fileId, fileName) {
-        const idStr = String(fileId);
-        const part1 = idStr.slice(0, 4);
-        const part2 = String(parseInt(idStr.slice(4), 10));
-        return `https://edge.forgecdn.net/files/${part1}/${part2}/${encodeURIComponent(fileName)}`;
+        const part1 = Math.floor(fileId / 1000);
+        const part2 = fileId % 1000;
+        return `https://mediafilez.forgecdn.net/files/${part1}/${part2}/${encodeURIComponent(fileName)}`;
+    }
+    cfDownloadUrlCandidates(file) {
+        const part1 = Math.floor(file.id / 1000);
+        const part2 = file.id % 1000;
+        const encoded = encodeURIComponent(file.fileName);
+        const plusEncoded = encoded.replace(/%20/g, '+');
+        const urls = [];
+        if (file.downloadUrl)
+            urls.push(file.downloadUrl);
+        urls.push(`https://mediafilez.forgecdn.net/files/${part1}/${part2}/${encoded}`);
+        urls.push(`https://edge.forgecdn.net/files/${part1}/${part2}/${encoded}`);
+        if (plusEncoded !== encoded) {
+            urls.push(`https://mediafilez.forgecdn.net/files/${part1}/${part2}/${plusEncoded}`);
+        }
+        return Array.from(new Set(urls));
     }
     async fetchCfFiles(modId, instance, type) {
         const { baseUrl, headers } = this.cfRequestConfig();
-        const url = new URL(`${baseUrl}/mods/${modId}/files`);
-        if (type !== 'shader' && type !== 'resourcepack') {
-            url.searchParams.set('gameVersion', instance.mcVersion);
+        const isValidMcVer = /^\d+\.\d+/.test(instance.mcVersion);
+        const query = async (withMcVer) => {
+            const url = new URL(`${baseUrl}/mods/${modId}/files`);
+            if (withMcVer && isValidMcVer) {
+                url.searchParams.set('gameVersion', instance.mcVersion);
+            }
+            if (type === 'mod' && instance.loader !== 'vanilla' && instance.loader !== 'rust' && instance.loader !== 'bedrock') {
+                const lid = CF_LOADER_IDS[instance.loader];
+                if (lid)
+                    url.searchParams.set('modLoaderType', String(lid));
+            }
+            url.searchParams.set('pageSize', '15');
+            const res = await fetchWithRetry(url.toString(), { headers });
+            if (!res.ok) {
+                throw new Error(`CurseForge files error: HTTP ${res.status}`);
+            }
+            const data = (await res.json());
+            return data.data || [];
+        };
+        let files = isValidMcVer ? await query(true) : [];
+        if (files.length === 0 && (type === 'shader' || type === 'resourcepack' || type === 'world')) {
+            files = await query(false);
         }
-        if (type === 'mod' && instance.loader !== 'vanilla') {
-            const lid = CF_LOADER_IDS[instance.loader];
-            if (lid)
-                url.searchParams.set('modLoaderType', String(lid));
-        }
-        url.searchParams.set('pageSize', '10');
-        const res = await fetch(url.toString(), { headers });
-        if (!res.ok) {
-            throw new Error(`CurseForge files error: HTTP ${res.status}`);
-        }
-        const data = (await res.json());
-        return data.data || [];
+        return files;
     }
     async fetchCfMod(modId) {
-        const { baseUrl, headers } = this.cfRequestConfig();
-        const res = await fetch(`${baseUrl}/mods/${modId}`, { headers });
-        if (!res.ok)
+        try {
+            const { baseUrl, headers } = this.cfRequestConfig();
+            const res = await fetchWithRetry(`${baseUrl}/mods/${modId}`, { headers });
+            if (!res.ok)
+                return null;
+            const data = (await res.json());
+            return data.data;
+        }
+        catch {
             return null;
-        const data = (await res.json());
-        return data.data;
+        }
     }
     async installCurseForgeItem(instanceId, modIdNum, type, metaOverride) {
         const instance = this.mcCore.getInstance(instanceId);
@@ -586,19 +720,59 @@ class CatalogService {
                 throw new Error(`Нет совместимой версии CurseForge #${current.modId} для ${instance.mcVersion} (${instance.loader}).`);
             }
             const file = files[0];
-            const downloadUrl = file.downloadUrl || this.cfDownloadUrlFallback(file.id, file.fileName);
+            const candidates = this.cfDownloadUrlCandidates(file);
             const itemType = current.isDep ? 'mod' : type;
             const folder = node_path_1.default.join(instance.dir, FOLDER_BY_TYPE[itemType]);
             node_fs_1.default.mkdirSync(folder, { recursive: true });
-            const destPath = node_path_1.default.join(folder, file.fileName);
+            const safeName = sanitizeFileName(file.fileName, itemType === 'mod' ? '.jar' : '.zip');
+            const destPath = node_path_1.default.join(folder, safeName);
             const sha1 = file.hashes?.find((h) => h.algo === 1)?.value;
             const modMeta = await this.fetchCfMod(current.modId);
             const displayName = !current.isDep && metaOverride?.title ? metaOverride.title : modMeta?.name || file.displayName;
             const taskId = `install-cf-${current.modId}-${Date.now()}`;
-            await this.downloader.downloadBatch(taskId, displayName, current.isDep ? 'Автоустановка зависимости CurseForge...' : 'Скачивание файла CurseForge...', [{ url: downloadUrl, dest: destPath, sha1, size: file.fileLength }], 2);
-            let storedFileName = file.fileName;
-            if (itemType === 'world' && file.fileName.toLowerCase().endsWith('.zip')) {
-                const worldDirName = node_path_1.default.basename(file.fileName, '.zip');
+            try {
+                await this.downloader.downloadBatch(taskId, displayName, current.isDep ? 'Автоустановка зависимости CurseForge...' : 'Скачивание файла CurseForge...', [
+                    {
+                        url: candidates[0],
+                        fallbackUrls: candidates.slice(1),
+                        dest: destPath,
+                        sha1,
+                        size: file.fileLength,
+                    },
+                ], 2);
+            }
+            catch (cfErr) {
+                // Fallback: if CurseForge blocks 3rd-party download, try exact match on Modrinth
+                if (!current.isDep && (metaOverride?.slug || metaOverride?.title || modMeta?.slug)) {
+                    try {
+                        const q = metaOverride?.slug || modMeta?.slug || metaOverride?.title || displayName;
+                        const mrRes = await this.searchModrinth({
+                            query: q,
+                            source: 'modrinth',
+                            type: itemType,
+                            mcVersion: instance.mcVersion,
+                            limit: 3,
+                        });
+                        if (mrRes.items[0]) {
+                            const mrInstall = await this.installModrinthItem(instanceId, mrRes.items[0].projectId, itemType, {
+                                title: mrRes.items[0].title,
+                                slug: mrRes.items[0].slug,
+                                iconUrl: mrRes.items[0].iconUrl,
+                                categories: mrRes.items[0].categories,
+                            });
+                            mrInstall.warnings.push(`CurseForge заблокировал скачивание — скачано зеркало с Modrinth (${mrRes.items[0].title}).`);
+                            return mrInstall;
+                        }
+                    }
+                    catch {
+                        // Fall through to original CurseForge error
+                    }
+                }
+                throw cfErr;
+            }
+            let storedFileName = safeName;
+            if (itemType === 'world' && safeName.toLowerCase().endsWith('.zip')) {
+                const worldDirName = node_path_1.default.basename(safeName, '.zip');
                 const worldDest = node_path_1.default.join(folder, worldDirName);
                 node_fs_1.default.mkdirSync(worldDest, { recursive: true });
                 new adm_zip_1.default(destPath).extractAllTo(worldDest, true);
