@@ -8,7 +8,112 @@ exports.generateOfflineUuid = generateOfflineUuid;
 const node_crypto_1 = __importDefault(require("node:crypto"));
 const node_fs_1 = __importDefault(require("node:fs"));
 const node_path_1 = __importDefault(require("node:path"));
+const node_child_process_1 = require("node:child_process");
 const downloader_1 = require("./downloader");
+function requestViaSystemCurl(url, options) {
+    return new Promise((resolve, reject) => {
+        const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
+        const args = [
+            '-4',
+            '-sS',
+            '-L',
+            '--max-time',
+            String(options.timeoutSec ?? 15),
+            '-X',
+            options.method,
+            '-w',
+            '\n__SHIROKIY_HTTP_STATUS__:%{http_code}',
+        ];
+        for (const [k, v] of Object.entries(options.headers || {})) {
+            args.push('-H', `${k}: ${v}`);
+        }
+        if (options.body !== undefined) {
+            args.push('--data-binary', '@-');
+        }
+        args.push(url);
+        const child = (0, node_child_process_1.spawn)(curlBin, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+        const outChunks = [];
+        const errChunks = [];
+        child.stdout.on('data', (d) => outChunks.push(d));
+        child.stderr.on('data', (d) => errChunks.push(d));
+        child.on('error', (err) => reject(err));
+        child.on('close', (code) => {
+            const stdout = Buffer.concat(outChunks).toString('utf-8');
+            const stderr = Buffer.concat(errChunks).toString('utf-8').trim();
+            const marker = '\n__SHIROKIY_HTTP_STATUS__:';
+            const idx = stdout.lastIndexOf(marker);
+            if (code !== 0 || idx === -1) {
+                reject(new Error(stderr || `Сетевая ошибка curl (код ${code})`));
+                return;
+            }
+            const status = Number(stdout.slice(idx + marker.length).trim()) || 0;
+            const text = stdout.slice(0, idx);
+            resolve({ status, ok: status >= 200 && status < 300, text });
+        });
+        if (options.body !== undefined) {
+            child.stdin.write(options.body, 'utf-8');
+        }
+        child.stdin.end();
+    });
+}
+async function resilientRequest(url, options = {}) {
+    const method = options.method || 'GET';
+    const headers = { 'User-Agent': downloader_1.USER_AGENT, ...(options.headers || {}) };
+    const timeoutMs = options.timeoutMs ?? 8000;
+    // 1. Prefer Electron's Chromium network stack (BoringSSL + system proxy) when running in desktop app
+    try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const electronNet = require('electron')?.net;
+        if (electronNet?.fetch) {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+            try {
+                const res = await electronNet.fetch(url, { method, headers, body: options.body, signal: ctrl.signal });
+                const text = await res.text();
+                clearTimeout(timer);
+                return { status: res.status, ok: res.ok, text };
+            }
+            finally {
+                clearTimeout(timer);
+            }
+        }
+    }
+    catch {
+        // Not in Electron or net.fetch failed — try Node fetch / system curl below
+    }
+    // 2. Standard Node fetch with bounded timeout
+    let fetchErr = null;
+    try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        try {
+            const res = await fetch(url, { method, headers, body: options.body, signal: ctrl.signal });
+            const text = await res.text();
+            clearTimeout(timer);
+            return { status: res.status, ok: res.ok, text };
+        }
+        finally {
+            clearTimeout(timer);
+        }
+    }
+    catch (err) {
+        fetchErr = err;
+    }
+    // 3. Fallback to OS native curl (Windows Schannel TLS / IPv4) when Node OpenSSL resets/times out
+    try {
+        return await requestViaSystemCurl(url, {
+            method,
+            headers,
+            body: options.body,
+            timeoutSec: Math.max(12, Math.ceil(timeoutMs / 1000) + 5),
+        });
+    }
+    catch (curlErr) {
+        const e = fetchErr;
+        const code = e?.cause?.code || e?.code;
+        throw new Error(`Не удалось подключиться к серверу авторизации (${code || curlErr.message}). Проверьте интернет или VPN.`);
+    }
+}
 const MS_REDIRECT_URI = 'https://login.live.com/oauth20_desktop.srf';
 const MS_SCOPE = 'service::user.auth.xboxlive.com::MBI_SSL';
 const DEFAULT_MS_CLIENT_ID = '00000000402b5328';
@@ -336,25 +441,59 @@ class AuthManager {
         if (!baseUrl.startsWith('http://') && !baseUrl.startsWith('https://')) {
             throw new Error('Некорректный URL сервера авторизации.');
         }
-        const authUrl = params.type === 'elyby'
-            ? `${baseUrl}/auth/authenticate`
-            : baseUrl.endsWith('/authserver')
-                ? `${baseUrl}/authenticate`
-                : `${baseUrl}/authserver/authenticate`;
-        const res = await fetch(authUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'User-Agent': downloader_1.USER_AGENT },
-            body: JSON.stringify({
-                agent: { name: 'Minecraft', version: 1 },
-                username: params.username.trim(),
-                password: params.password,
-                clientToken: node_crypto_1.default.randomUUID(),
-                requestUser: true,
-            }),
+        const authUrls = params.type === 'elyby'
+            ? [
+                `${baseUrl}/auth/authenticate`,
+                `${baseUrl}/api/authlib-injector/authserver/authenticate`,
+            ]
+            : [
+                baseUrl.endsWith('/authserver')
+                    ? `${baseUrl}/authenticate`
+                    : `${baseUrl}/authserver/authenticate`,
+            ];
+        const payload = JSON.stringify({
+            agent: { name: 'Minecraft', version: 1 },
+            username: params.username.trim(),
+            password: params.password,
+            clientToken: node_crypto_1.default.randomUUID(),
+            requestUser: true,
         });
-        const data = (await res.json());
+        let res = null;
+        let lastNetErr = null;
+        for (const authUrl of authUrls) {
+            try {
+                res = await resilientRequest(authUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                    body: payload,
+                    timeoutMs: 9000,
+                });
+                if (res.status !== 404)
+                    break;
+            }
+            catch (err) {
+                lastNetErr = err instanceof Error ? err : new Error(String(err));
+            }
+        }
+        if (!res) {
+            throw lastNetErr || new Error('Не удалось связаться с сервером авторизации.');
+        }
+        let data = {};
+        try {
+            data = JSON.parse(res.text);
+        }
+        catch {
+            throw new Error(`Сервер авторизации вернул неожиданный ответ (HTTP ${res.status}).`);
+        }
         if (!res.ok || !data.accessToken || !data.selectedProfile) {
-            throw new Error(data.errorMessage || data.error || `Ошибка входа (${res.status})`);
+            const rawErr = data.errorMessage || data.message || data.error || `Ошибка входа (HTTP ${res.status})`;
+            if (/two.?factor|totp|2fa/i.test(rawErr)) {
+                throw new Error('На аккаунте Ely.by включена 2FA. Введите пароль с кодом в формате: пароль:КОД_2FA');
+            }
+            if (/invalid credentials/i.test(rawErr)) {
+                throw new Error('Неверный email/ник или пароль.');
+            }
+            throw new Error(rawErr);
         }
         const uuid = formatUuid(data.selectedProfile.id);
         const acc = {
@@ -363,7 +502,9 @@ class AuthManager {
             username: data.selectedProfile.name,
             uuid,
             accessToken: data.accessToken,
-            authServerUrl: params.type === 'elyby' ? 'https://authserver.ely.by' : baseUrl,
+            authServerUrl: params.type === 'elyby'
+                ? 'https://authserver.ely.by/api/authlib-injector'
+                : baseUrl,
             avatarUrl: params.type === 'elyby'
                 ? `https://skinsystem.ely.by/skins/${encodeURIComponent(data.selectedProfile.name)}.png`
                 : undefined,
@@ -378,14 +519,18 @@ class AuthManager {
         if (node_fs_1.default.existsSync(jarPath) && node_fs_1.default.statSync(jarPath).size > 50_000) {
             return jarPath;
         }
-        const metaRes = await fetch('https://authlib-injector.yushi.moe/artifact/latest.json', {
-            headers: { 'User-Agent': downloader_1.USER_AGENT },
+        const metaRes = await resilientRequest('https://authlib-injector.yushi.moe/artifact/latest.json', {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            timeoutMs: 10_000,
         });
         if (!metaRes.ok) {
-            throw new Error(`Не удалось получить метаданные authlib-injector (${metaRes.status})`);
+            throw new Error(`Не удалось получить метаданные authlib-injector (HTTP ${metaRes.status})`);
         }
-        const meta = (await metaRes.json());
-        await this.downloader.downloadSingle(meta.download_url, jarPath);
+        const meta = JSON.parse(metaRes.text);
+        await this.downloader.downloadSingle(meta.download_url, jarPath, {
+            sha256: meta.checksums?.sha256,
+        });
         return jarPath;
     }
 }

@@ -10,6 +10,7 @@ const node_fs_1 = __importDefault(require("node:fs"));
 const node_path_1 = __importDefault(require("node:path"));
 const node_crypto_1 = __importDefault(require("node:crypto"));
 const node_events_1 = require("node:events");
+const node_child_process_1 = require("node:child_process");
 exports.USER_AGENT = 'ShirokiyLauncher/1.0.0 (Minecraft Desktop Launcher)';
 function computeFileHash(filePath, algo) {
     return new Promise((resolve, reject) => {
@@ -96,6 +97,40 @@ function isValidZipHeader(filePath) {
     catch {
         return false;
     }
+}
+function downloadViaSystemCurl(url, tmpPath, headers, signal) {
+    return new Promise((resolve, reject) => {
+        const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
+        const args = ['-4', '-sS', '-L', '--fail', '--max-time', '90', '-A', exports.USER_AGENT];
+        for (const [k, v] of Object.entries(headers || {})) {
+            args.push('-H', `${k}: ${v}`);
+        }
+        args.push('-o', tmpPath, url);
+        const child = (0, node_child_process_1.spawn)(curlBin, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+        const errChunks = [];
+        child.stderr.on('data', (d) => errChunks.push(d));
+        const onAbort = () => {
+            try {
+                child.kill();
+            }
+            catch { /* ignore */ }
+            reject(new Error('Загрузка отменена'));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        child.on('error', (err) => {
+            signal?.removeEventListener('abort', onAbort);
+            reject(err);
+        });
+        child.on('close', (code) => {
+            signal?.removeEventListener('abort', onAbort);
+            if (code === 0 && node_fs_1.default.existsSync(tmpPath) && node_fs_1.default.statSync(tmpPath).size > 0) {
+                resolve();
+            }
+            else {
+                reject(new Error(Buffer.concat(errChunks).toString('utf-8').trim() || `curl exit ${code}`));
+            }
+        });
+    });
 }
 function normalizeDownloadUrl(rawUrl) {
     try {
@@ -282,6 +317,29 @@ class DownloadManager {
                     if (stallTimer)
                         clearTimeout(stallTimer);
                     options?.signal?.removeEventListener('abort', onParentAbort);
+                }
+            }
+            // If Node fetch failed due to TLS/connect reset (e.g. OpenSSL vs Schannel), try OS curl fallback
+            if (!options?.signal?.aborted) {
+                const curlTmp = `${dest}.${process.pid}.${Date.now()}.curl.part`;
+                try {
+                    await downloadViaSystemCurl(targetUrl, curlTmp, options?.headers, options?.signal);
+                    if (options?.sha1 || options?.sha256 || options?.sha512) {
+                        const ok = await verifyFileHash(curlTmp, options.sha1, options.sha512, options.sha256);
+                        if (!ok) {
+                            safeRemoveSync(curlTmp);
+                            throw new Error(`Контрольная сумма не совпала: ${node_path_1.default.basename(dest)}`);
+                        }
+                    }
+                    else if (dest.toLowerCase().endsWith('.zip') && !isValidZipHeader(curlTmp)) {
+                        safeRemoveSync(curlTmp);
+                        throw new Error(`Сервер вернул повреждённый ZIP-архив для ${node_path_1.default.basename(dest)}`);
+                    }
+                    await safeReplaceFile(curlTmp, dest);
+                    return;
+                }
+                catch {
+                    safeRemoveSync(curlTmp);
                 }
             }
         }

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { once } from 'node:events';
+import { spawn } from 'node:child_process';
 import { DownloadTaskProgress } from '../shared/types';
 
 export interface DownloadFileItem {
@@ -105,6 +106,42 @@ function isValidZipHeader(filePath: string): boolean {
   } catch {
     return false;
   }
+}
+
+function downloadViaSystemCurl(
+  url: string,
+  tmpPath: string,
+  headers?: Record<string, string>,
+  signal?: AbortSignal
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
+    const args = ['-4', '-sS', '-L', '--fail', '--max-time', '90', '-A', USER_AGENT];
+    for (const [k, v] of Object.entries(headers || {})) {
+      args.push('-H', `${k}: ${v}`);
+    }
+    args.push('-o', tmpPath, url);
+    const child = spawn(curlBin, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    const errChunks: Buffer[] = [];
+    child.stderr.on('data', (d: Buffer) => errChunks.push(d));
+    const onAbort = () => {
+      try { child.kill(); } catch { /* ignore */ }
+      reject(new Error('Загрузка отменена'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    child.on('error', (err) => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      signal?.removeEventListener('abort', onAbort);
+      if (code === 0 && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
+        resolve();
+      } else {
+        reject(new Error(Buffer.concat(errChunks).toString('utf-8').trim() || `curl exit ${code}`));
+      }
+    });
+  });
 }
 
 function normalizeDownloadUrl(rawUrl: string): string {
@@ -309,6 +346,28 @@ export class DownloadManager {
         } finally {
           if (stallTimer) clearTimeout(stallTimer);
           options?.signal?.removeEventListener('abort', onParentAbort);
+        }
+      }
+
+      // If Node fetch failed due to TLS/connect reset (e.g. OpenSSL vs Schannel), try OS curl fallback
+      if (!options?.signal?.aborted) {
+        const curlTmp = `${dest}.${process.pid}.${Date.now()}.curl.part`;
+        try {
+          await downloadViaSystemCurl(targetUrl, curlTmp, options?.headers, options?.signal);
+          if (options?.sha1 || options?.sha256 || options?.sha512) {
+            const ok = await verifyFileHash(curlTmp, options.sha1, options.sha512, options.sha256);
+            if (!ok) {
+              safeRemoveSync(curlTmp);
+              throw new Error(`Контрольная сумма не совпала: ${path.basename(dest)}`);
+            }
+          } else if (dest.toLowerCase().endsWith('.zip') && !isValidZipHeader(curlTmp)) {
+            safeRemoveSync(curlTmp);
+            throw new Error(`Сервер вернул повреждённый ZIP-архив для ${path.basename(dest)}`);
+          }
+          await safeReplaceFile(curlTmp, dest);
+          return;
+        } catch {
+          safeRemoveSync(curlTmp);
         }
       }
     }
