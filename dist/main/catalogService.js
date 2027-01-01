@@ -1187,11 +1187,15 @@ class CatalogService {
                 continue;
             if (!f.downloads || f.downloads.length === 0)
                 continue;
-            const safeRel = f.path.replace(/\\/g, '/').replace(/^\/+/, '');
-            if (safeRel.includes('..'))
+            const safeRelRaw = f.path.replace(/\\/g, '/').replace(/^\/+/, '');
+            if (safeRelRaw.includes('..'))
                 continue;
+            const dirPart = node_path_1.default.posix.dirname(safeRelRaw);
+            const basePart = sanitizeFileName(node_path_1.default.posix.basename(safeRelRaw), '.jar');
+            const safeRel = dirPart && dirPart !== '.' ? `${dirPart}/${basePart}` : basePart;
             downloads.push({
                 url: f.downloads[0],
+                fallbackUrls: f.downloads.slice(1),
                 dest: node_path_1.default.join(inst.dir, safeRel),
                 sha1: f.hashes?.sha1,
                 sha512: f.hashes?.sha512,
@@ -1215,7 +1219,18 @@ class CatalogService {
                 });
             }
         }
-        await this.downloader.downloadBatch(`mrpack-${inst.id}`, `Импорт «${inst.name}»`, 'Скачивание файлов модпака (.mrpack)...', downloads, this.store.getSettings().concurrentDownloads);
+        try {
+            await this.downloader.downloadBatch(`mrpack-${inst.id}`, `Импорт «${inst.name}»`, 'Скачивание файлов модпака (.mrpack)...', downloads, Math.min(4, Math.max(1, this.store.getSettings().concurrentDownloads)));
+        }
+        catch (err) {
+            try {
+                this.mcCore.deleteInstance(inst.id);
+            }
+            catch {
+                // Ignore cleanup failure
+            }
+            throw err;
+        }
         for (const entry of zip.getEntries()) {
             if (entry.isDirectory)
                 continue;
@@ -1267,10 +1282,13 @@ class CatalogService {
                 const fileData = json.data;
                 if (!fileData)
                     continue;
-                const dlUrl = fileData.downloadUrl || this.cfDownloadUrlFallback(fileData.id, fileData.fileName);
+                const candidates = this.cfDownloadUrlCandidates(fileData);
+                const safeModName = sanitizeFileName(fileData.fileName, '.jar');
                 downloads.push({
-                    url: dlUrl,
-                    dest: node_path_1.default.join(inst.dir, 'mods', fileData.fileName),
+                    url: candidates[0],
+                    fallbackUrls: candidates.slice(1),
+                    dest: node_path_1.default.join(inst.dir, 'mods', safeModName),
+                    sha1: fileData.hashes?.find((h) => h.algo === 1)?.value,
                     size: fileData.fileLength,
                 });
                 records.push({
@@ -1279,9 +1297,9 @@ class CatalogService {
                     projectId: String(f.projectID),
                     versionId: String(f.fileID),
                     slug: String(f.projectID),
-                    name: fileData.displayName || fileData.fileName,
+                    name: fileData.displayName || safeModName,
                     type: 'mod',
-                    fileName: fileData.fileName,
+                    fileName: safeModName,
                     versionNumber: fileData.displayName || String(f.fileID),
                     categories: [],
                     enabled: true,
@@ -1293,7 +1311,18 @@ class CatalogService {
             }
         }
         if (downloads.length > 0) {
-            await this.downloader.downloadBatch(`cfpack-${inst.id}`, `Импорт «${inst.name}»`, 'Скачивание модов CurseForge...', downloads, this.store.getSettings().concurrentDownloads);
+            try {
+                await this.downloader.downloadBatch(`cfpack-${inst.id}`, `Импорт «${inst.name}»`, 'Скачивание модов CurseForge...', downloads, Math.min(4, Math.max(1, this.store.getSettings().concurrentDownloads)));
+            }
+            catch (err) {
+                try {
+                    this.mcCore.deleteInstance(inst.id);
+                }
+                catch {
+                    // Ignore cleanup failure
+                }
+                throw err;
+            }
         }
         const overridesDir = (manifest.overrides || 'overrides').replace(/\/+$/, '') + '/';
         for (const entry of zip.getEntries()) {

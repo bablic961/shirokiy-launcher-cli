@@ -112,29 +112,73 @@ function downloadViaSystemCurl(
   url: string,
   tmpPath: string,
   headers?: Record<string, string>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onProgressBytes?: (addedBytes: number) => void
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
-    const args = ['-4', '-sS', '-L', '--fail', '--max-time', '90', '-A', USER_AGENT];
+    const args = [
+      '-4',
+      '-sS',
+      '-L',
+      '--fail',
+      '-C',
+      '-',
+      '--connect-timeout',
+      '25',
+      '--speed-time',
+      '60',
+      '--speed-limit',
+      '512',
+      '-A',
+      USER_AGENT,
+    ];
     for (const [k, v] of Object.entries(headers || {})) {
       args.push('-H', `${k}: ${v}`);
     }
     args.push('-o', tmpPath, url);
+    let lastSize = fs.existsSync(tmpPath) ? fs.statSync(tmpPath).size : 0;
+    const poll = setInterval(() => {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          const cur = fs.statSync(tmpPath).size;
+          if (cur > lastSize) {
+            onProgressBytes?.(cur - lastSize);
+            lastSize = cur;
+          }
+        }
+      } catch {
+        // ignore stat errors while writing
+      }
+    }, 350);
+
     const child = spawn(curlBin, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
     const errChunks: Buffer[] = [];
     child.stderr.on('data', (d: Buffer) => errChunks.push(d));
+    const cleanup = () => {
+      clearInterval(poll);
+      signal?.removeEventListener('abort', onAbort);
+    };
     const onAbort = () => {
+      cleanup();
       try { child.kill(); } catch { /* ignore */ }
       reject(new Error('Загрузка отменена'));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
     child.on('error', (err) => {
-      signal?.removeEventListener('abort', onAbort);
+      cleanup();
       reject(err);
     });
     child.on('close', (code) => {
-      signal?.removeEventListener('abort', onAbort);
+      try {
+        if (fs.existsSync(tmpPath)) {
+          const cur = fs.statSync(tmpPath).size;
+          if (cur > lastSize) onProgressBytes?.(cur - lastSize);
+        }
+      } catch {
+        // ignore
+      }
+      cleanup();
       if (code === 0 && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
         resolve();
       } else {
@@ -212,13 +256,18 @@ export class DownloadManager {
     let lastErr: Error | null = null;
     for (let uIdx = 0; uIdx < urls.length; uIdx++) {
       const targetUrl = urls[uIdx];
-      const maxAttempts = uIdx === 0 ? 5 : 2;
+      const tmp = `${dest}.${process.pid}.${uIdx}.part`;
+      safeRemoveSync(tmp);
+
+      let maxAttempts = uIdx === 0 ? 6 : 3;
+      let resumeBonusUsed = 0;
+
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        const tmp = `${dest}.${process.pid}.${Date.now()}.${attempt}.part`;
         const attemptCtrl = new AbortController();
         let stallTimer: NodeJS.Timeout | null = null;
         let timedOut = false;
         let out: fs.WriteStream | null = null;
+        let keepPartialForResume = false;
 
         const resetStallTimer = () => {
           if (stallTimer) clearTimeout(stallTimer);
@@ -232,45 +281,74 @@ export class DownloadManager {
         options?.signal?.addEventListener('abort', onParentAbort, { once: true });
 
         try {
+          const existingOffset = fs.existsSync(tmp) ? fs.statSync(tmp).size : 0;
+          const reqHeaders: Record<string, string> = {
+            'User-Agent': USER_AGENT,
+            Accept: '*/*',
+            ...(options?.headers || {}),
+          };
+          if (existingOffset > 0) {
+            reqHeaders.Range = `bytes=${existingOffset}-`;
+          }
+
           resetStallTimer();
           const res = await fetch(targetUrl, {
             signal: attemptCtrl.signal,
-            headers: {
-              'User-Agent': USER_AGENT,
-              Accept: '*/*',
-              ...(options?.headers || {}),
-            },
+            headers: reqHeaders,
             redirect: 'follow',
           });
           if (res.status === 429) {
             const retryAfter = Number(res.headers.get('retry-after') || '0');
             const waitMs = Math.min(10_000, Math.max(1500, retryAfter * 1000));
             if (stallTimer) clearTimeout(stallTimer);
+            keepPartialForResume = true;
             await new Promise((r) => setTimeout(r, waitMs));
             throw new Error(`HTTP 429 (лимит запросов) при скачивании ${path.basename(dest)}`);
           }
+          if (res.status === 416 && existingOffset > 0) {
+            // Range not satisfiable — verify if already complete, otherwise restart cleanly
+            if (options?.sha1 || options?.sha256 || options?.sha512) {
+              if (await verifyFileHash(tmp, options.sha1, options.sha512, options.sha256)) {
+                await safeReplaceFile(tmp, dest);
+                return;
+              }
+            }
+            safeRemoveSync(tmp);
+            throw new Error(`Сброс докачки (HTTP 416): ${path.basename(dest)}`);
+          }
           if (!res.ok) {
             const err = new Error(`HTTP ${res.status} при скачивании ${path.basename(dest)}`);
-            // On 403/404, try next mirror immediately instead of retrying the same dead URL 5 times
             if ((res.status === 403 || res.status === 404) && uIdx < urls.length - 1) {
               lastErr = err;
               break;
             }
             throw err;
           }
-          const totalHeader = res.headers.get('content-length');
-          const totalBytes = totalHeader ? Number(totalHeader) : null;
+
+          const isPartial = res.status === 206 && existingOffset > 0;
+          const contentLenHeader = res.headers.get('content-length');
+          const contentLen = contentLenHeader ? Number(contentLenHeader) : null;
+          let expectedTotalBytes: number | null = null;
+          if (isPartial) {
+            const cr = res.headers.get('content-range') || '';
+            const m = cr.match(/\/(\d+)$/);
+            expectedTotalBytes = m ? Number(m[1]) : contentLen ? existingOffset + contentLen : null;
+          } else {
+            expectedTotalBytes = contentLen;
+          }
+
           if (!res.body) {
             throw new Error(`Пустой ответ сервера при скачивании ${path.basename(dest)}`);
           }
 
-          out = fs.createWriteStream(tmp);
+          out = fs.createWriteStream(tmp, { flags: isPartial ? 'a' : 'w' });
           const outStream = out;
           let outErr: Error | null = null;
           outStream.on('error', (e) => {
             outErr = e;
           });
 
+          let receivedThisAttempt = 0;
           const reader = res.body.getReader();
           try {
             while (true) {
@@ -283,9 +361,13 @@ export class DownloadManager {
                 if (!outStream.write(buf)) {
                   await once(outStream, 'drain');
                 }
-                options?.onChunk?.(buf.length, totalBytes);
+                receivedThisAttempt += buf.length;
+                options?.onChunk?.(buf.length, expectedTotalBytes);
               }
             }
+          } catch (readErr) {
+            if (receivedThisAttempt > 0) keepPartialForResume = true;
+            throw readErr;
           } finally {
             try {
               reader.releaseLock();
@@ -299,6 +381,19 @@ export class DownloadManager {
           await once(outStream, 'close');
           out = null;
           if (outErr) throw outErr;
+
+          const actualSize = fs.existsSync(tmp) ? fs.statSync(tmp).size : 0;
+          if (expectedTotalBytes && actualSize < expectedTotalBytes) {
+            // Stream closed early before full Content-Length! Keep .part and resume via HTTP Range!
+            keepPartialForResume = true;
+            if (receivedThisAttempt > 0 && resumeBonusUsed < 6) {
+              maxAttempts++;
+              resumeBonusUsed++;
+            }
+            throw new Error(
+              `Загрузка прервалась на ${(actualSize / 1048576).toFixed(1)}/${(expectedTotalBytes / 1048576).toFixed(1)} МБ (${path.basename(dest)})`
+            );
+          }
 
           if (options?.sha1 || options?.sha256 || options?.sha512) {
             const ok = await verifyFileHash(tmp, options.sha1, options.sha512, options.sha256);
@@ -324,8 +419,11 @@ export class DownloadManager {
             }
             out = null;
           }
-          safeRemoveSync(tmp);
+          if (!keepPartialForResume) {
+            safeRemoveSync(tmp);
+          }
           if (options?.signal?.aborted) {
+            safeRemoveSync(tmp);
             throw new Error('Загрузка отменена');
           }
           const errCause = (err as Error & { cause?: { code?: string; hostname?: string } })?.cause;
@@ -340,7 +438,7 @@ export class DownloadManager {
             ? err
             : new Error(String(err));
           if (attempt < maxAttempts - 1) {
-            const backoff = Math.min(5000, 900 * (attempt + 1));
+            const backoff = Math.min(4000, 700 * (attempt + 1));
             await new Promise((r) => setTimeout(r, backoff));
           }
         } finally {
@@ -349,27 +447,38 @@ export class DownloadManager {
         }
       }
 
-      // If Node fetch failed due to TLS/connect reset (e.g. OpenSSL vs Schannel), try OS curl fallback
+      // If Node fetch failed due to TLS/truncation, resume & finish via OS native curl (-C - + Schannel)
       if (!options?.signal?.aborted) {
-        const curlTmp = `${dest}.${process.pid}.${Date.now()}.curl.part`;
-        try {
-          await downloadViaSystemCurl(targetUrl, curlTmp, options?.headers, options?.signal);
-          if (options?.sha1 || options?.sha256 || options?.sha512) {
-            const ok = await verifyFileHash(curlTmp, options.sha1, options.sha512, options.sha256);
-            if (!ok) {
-              safeRemoveSync(curlTmp);
-              throw new Error(`Контрольная сумма не совпала: ${path.basename(dest)}`);
+        for (let cTry = 0; cTry < 4; cTry++) {
+          try {
+            await downloadViaSystemCurl(targetUrl, tmp, options?.headers, options?.signal, (added) => {
+              options?.onChunk?.(added, null);
+            });
+            if (options?.sha1 || options?.sha256 || options?.sha512) {
+              const ok = await verifyFileHash(tmp, options.sha1, options.sha512, options.sha256);
+              if (!ok) {
+                safeRemoveSync(tmp);
+                throw new Error(`Контрольная сумма не совпала: ${path.basename(dest)}`);
+              }
+            } else if (dest.toLowerCase().endsWith('.zip') && !isValidZipHeader(tmp)) {
+              safeRemoveSync(tmp);
+              throw new Error(`Сервер вернул повреждённый ZIP-архив для ${path.basename(dest)}`);
             }
-          } else if (dest.toLowerCase().endsWith('.zip') && !isValidZipHeader(curlTmp)) {
-            safeRemoveSync(curlTmp);
-            throw new Error(`Сервер вернул повреждённый ZIP-архив для ${path.basename(dest)}`);
+            await safeReplaceFile(tmp, dest);
+            return;
+          } catch (curlErr) {
+            if (options?.signal?.aborted) {
+              safeRemoveSync(tmp);
+              throw new Error('Загрузка отменена');
+            }
+            lastErr = curlErr instanceof Error ? curlErr : lastErr;
+            if (cTry < 3) {
+              await new Promise((r) => setTimeout(r, 1200 * (cTry + 1)));
+            }
           }
-          await safeReplaceFile(curlTmp, dest);
-          return;
-        } catch {
-          safeRemoveSync(curlTmp);
         }
       }
+      safeRemoveSync(tmp);
     }
     throw lastErr || new Error(`Не удалось скачать ${path.basename(dest)}`);
   }

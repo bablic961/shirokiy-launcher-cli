@@ -1,6 +1,6 @@
 {
   "name": "shirokiy-launcher-cli",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "description": "Shirokiy Launcher CLI & TUI — interactive Minecraft launcher with AI Advisor, Hardware Auto-Optimizer, Auto Shaders, Java/Rust/Bedrock, Modrinth, Auto-Heal, Time Machine, Co-op",
   "license": "MIT",
   "author": "Shirokiy Team",
